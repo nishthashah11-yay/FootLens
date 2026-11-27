@@ -1,11 +1,42 @@
+I audited the whole file and rewrote it as one complete `app.py`.
 
+**What caused the crash:** `simple_regression` converted `x` and `y` to numeric and then passed the resulting NumPy arrays into `pearson_corr`. `pearson_corr` assumed they were still pandas objects, so it failed. That is also why the earlier `.notna()` error appeared.
+
+**What changed:**
+- Every numeric conversion now goes through one function, `safe_numeric()`. It accepts Series, arrays, lists, strings, `None`, NaN, infinity, `"N/A"` and percentages.
+- Correlation and regression are rebuilt on top of it as `safe_correlation()` and `safe_regression()`. They align the pairs, drop NaN and infinite values, and return `None` if there are fewer than 3 valid pairs or either variable has zero variance. I used 3 rather than 2 because r from two points is always ±1 and meaningless.
+- The regression is computed directly from the least-squares formulas, so it can't raise `polyfit` errors.
+- The correlation matrix only uses columns that were converted to numeric and have enough variation.
+- Every chart goes through `safe_plot()`, which shows "Not enough valid data for this analysis." instead of raising an exception.
+- CSV loading now reads from the upload or the repo file and tries several encodings and separators, with `from io import BytesIO` imported.
+- Column detection uses one alias table that ignores case, spaces and underscores.
+- Preprocessing happens silently inside `app.py`. Nothing is zero-filled or invented, and anything that can't be calculated stays NaN. The one exception is Season: if the CSV has no season column, it is derived from the injury date using a July start.
+- RQ1–RQ10 are each tied to a matching chart or relationship panel, with the question labelled above it.
+- `use_container_width` is removed, because newer Streamlit versions deprecate it.
+
+Matches missed, team wins and team points are derived from the "missed match" result columns, so a row with no recorded match results stays missing rather than becoming 0.
+
+I couldn't run this against your CSV here, so I haven't confirmed that your column names are detected. If an RQ chart shows "Not enough valid data", send me the CSV header row and I'll adjust the alias table.
+
+```python
+"""
+FootLens — Football Injury Intelligence & Analytics
+IBCP Mathematics for AI-II project dashboard (Streamlit).
+"""
+import calendar
+import html
+import logging
+import re
 from io import BytesIO
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
-from pathlib import Path
+
+logger = logging.getLogger("footlens")
 
 st.set_page_config(
     page_title="FootLens | Football Injury Analytics",
@@ -15,1553 +46,1312 @@ st.set_page_config(
 )
 
 # ============================================================
-# FOOTLENS — FOOTBALL INJURY MATHEMATICS / AI-II DASHBOARD
-# ============================================================
-
-# -----------------------------
 # Styling
-# -----------------------------
+# ============================================================
 st.markdown(
     """
     <style>
     @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap');
-
-    html, body, [class*="css"] {
-        font-family: "DM Sans", sans-serif;
-    }
-
-    .stApp {
-        background: #07181a;
-        color: #f3fbf9;
-    }
-
-    [data-testid="stSidebar"] {
-        background: #0a2224;
-        border-right: 1px solid #17383a;
-    }
-
-    .hero {
-        padding: 1.4rem 1.6rem;
-        border: 1px solid #1d4546;
-        border-radius: 18px;
-        background: linear-gradient(135deg, #0c292b 0%, #0a1e20 60%, #102f2c 100%);
-        margin-bottom: 1rem;
-    }
-
-    .hero h1 {
-        font-family: "Space Grotesk", sans-serif;
-        margin: 0;
-        font-size: 2.3rem;
-    }
-
-    .hero p {
-        color: #b9d2cf;
-        margin: .45rem 0 0 0;
-    }
-
-    .metric-card {
-        background: #0b2426;
-        border: 1px solid #1a4142;
-        border-radius: 14px;
-        padding: 1rem;
-        min-height: 108px;
-    }
-
-    .metric-label {
-        color: #8fb0ad;
-        font-size: .82rem;
-        text-transform: uppercase;
-        letter-spacing: .06em;
-    }
-
-    .metric-value {
-        color: #f4fffc;
-        font-family: "Space Grotesk", sans-serif;
-        font-size: 1.75rem;
-        font-weight: 700;
-        margin-top: .3rem;
-    }
-
-    .metric-help {
-        color: #8fb0ad;
-        font-size: .75rem;
-        margin-top: .2rem;
-    }
-
-    .section-title {
-        font-family: "Space Grotesk", sans-serif;
-        font-size: 1.35rem;
-        font-weight: 700;
-        margin: 1.2rem 0 .4rem;
-    }
-
-    .note {
-        background: #0a2022;
-        border-left: 4px solid #65d6b7;
-        border-radius: 8px;
-        padding: .75rem 1rem;
-        color: #c7dcda;
-        font-size: .9rem;
-    }
-
-    .formula {
-        background: #061416;
-        border: 1px solid #173638;
-        border-radius: 10px;
-        padding: .8rem 1rem;
-        font-family: "Space Grotesk", monospace;
-        color: #dff8f1;
-        margin: .5rem 0;
-    }
-
-    .small {
-        color: #9db8b5;
-        font-size: .82rem;
-    }
-
-    div[data-testid="stMetric"] {
-        background: #0b2426;
-        border: 1px solid #1a4142;
-        padding: .8rem;
-        border-radius: 14px;
-    }
-
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 6px;
-    }
-
-    .stTabs [data-baseweb="tab"] {
-        background: #0b2426;
-        border-radius: 9px 9px 0 0;
-    }
+    html, body, [class*="css"] { font-family: "DM Sans", sans-serif; }
+    .stApp { background: #07181a; color: #f3fbf9; }
+    [data-testid="stSidebar"] { background: #0a2224; border-right: 1px solid #17383a; }
+    .hero { padding: 1.4rem 1.6rem; border: 1px solid #1d4546; border-radius: 18px;
+            background: linear-gradient(135deg, #0c292b 0%, #0a1e20 60%, #102f2c 100%); margin-bottom: 1rem; }
+    .hero h1 { font-family: "Space Grotesk", sans-serif; margin: 0; font-size: 2.3rem; }
+    .hero p { color: #b9d2cf; margin: .45rem 0 0 0; }
+    .metric-card { background: #0b2426; border: 1px solid #1a4142; border-radius: 14px; padding: 1rem; min-height: 108px; }
+    .metric-label { color: #8fb0ad; font-size: .82rem; text-transform: uppercase; letter-spacing: .06em; }
+    .metric-value { color: #f4fffc; font-family: "Space Grotesk", sans-serif; font-size: 1.6rem; font-weight: 700; margin-top: .3rem; }
+    .metric-help { color: #8fb0ad; font-size: .75rem; margin-top: .2rem; }
+    .section-title { font-family: "Space Grotesk", sans-serif; font-size: 1.35rem; font-weight: 700; margin: 1.2rem 0 .4rem; }
+    .rq-title { font-family: "Space Grotesk", sans-serif; font-size: 1.05rem; font-weight: 600; color: #65d6b7; margin: 1.2rem 0 .3rem; }
+    .note { background: #0a2022; border-left: 4px solid #65d6b7; border-radius: 8px; padding: .75rem 1rem; color: #c7dcda; font-size: .9rem; margin: .5rem 0; }
+    .formula { background: #061416; border: 1px solid #173638; border-radius: 10px; padding: .8rem 1rem;
+               font-family: "Space Grotesk", monospace; color: #dff8f1; margin: .5rem 0; }
+    div[data-testid="stMetric"] { background: #0b2426; border: 1px solid #1a4142; padding: .8rem; border-radius: 14px; }
+    .stTabs [data-baseweb="tab-list"] { gap: 6px; }
+    .stTabs [data-baseweb="tab"] { background: #0b2426; border-radius: 9px 9px 0 0; }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-# -----------------------------
-# Data source and flexible preprocessing
-# -----------------------------
-DEFAULT_FILE = Path(__file__).resolve().parent / "footlens_cleaned_injuries.csv"
+# ============================================================
+# Constants
+# ============================================================
+NO_DATA = "Not enough valid data for this analysis."
+MIN_OBS = 3            # minimum valid paired observations for r / regression
+MIN_GROUP = 3          # default minimum records per group for group comparisons
+NA_TOKENS = ["N/A", "n/a", "NA", "null", "NULL", "None", "-", "--", ""]
+MISSING_TEXT = {"", "nan", "none", "null", "n/a", "na", "-", "--", "nat"}
+UNKNOWN_LABELS = {"Unknown", "Unknown Club", "Unknown injury", "Unknown Player"}
+DEFAULT_CSV_NAME = "footlens_cleaned_injuries.csv"
+HOVER_COLS = ["Player_Name", "Club_Name", "Injury_Family"]
 
+LABELS = {
+    "Age": "Age (years)",
+    "FIFA_Rating": "FIFA rating",
+    "Recovery_Duration_Days": "Recovery duration (days)",
+    "Pre_Injury_Performance": "Pre-injury performance",
+    "Post_Injury_Performance": "Post-injury performance",
+    "Performance_Delta": "Performance change (post − pre)",
+    "Matches_Missed_Count": "Matches missed",
+    "Team_Wins_During_Absence": "Team wins during absence",
+    "Team_Points_During_Absence": "Team points during absence",
+    "Team_Win_Pct": "Team win percentage (%)",
+    "Team_Avg_Goal_Difference": "Team avg goal difference",
+}
+
+NUMERIC_VARS = [
+    "Age", "FIFA_Rating", "Recovery_Duration_Days", "Pre_Injury_Performance",
+    "Post_Injury_Performance", "Performance_Delta", "Matches_Missed_Count",
+    "Team_Wins_During_Absence", "Team_Points_During_Absence", "Team_Win_Pct",
+    "Team_Avg_Goal_Difference",
+]
+
+# Centralised column-name resolution table (matching ignores case, spaces, underscores).
 ALIASES = {
-    "Player_Name": ["Player_Name", "Player Name", "Name", "Player", "player_name"],
-    "Club_Name": ["Club_Name", "Club Name", "Team Name", "Team", "Club", "club_name"],
-    "Position": ["Position", "position", "Player_Position", "Position_Code"],
-    "Age": ["Age", "age", "Player_Age"],
-    "Season": ["Season", "season", "Year", "year"],
-    "FIFA_Rating": ["FIFA_Rating", "FIFA Rating", "FIFA rating", "Overall_Rating", "Rating"],
-    "Injury": ["Injury", "Injury_Type", "Injury Type", "injury", "injury_type"],
-    "Date of Injury": ["Date of Injury", "Date_of_Injury", "Injury_Date", "Injury Date", "date_of_injury"],
-    "Date of return": ["Date of return", "Date_of_return", "Return_Date", "Return Date", "date_of_return"],
-    "Recovery_Duration_Days": ["Recovery_Duration_Days", "Recovery Duration Days", "Recovery_Days", "Recovery Duration", "Recovery_Duration", "Recovery days", "Recovery"],
+    "Player_Name": ["Player_Name", "Player Name", "Player", "Name"],
+    "Club_Name": ["Club_Name", "Club Name", "Club", "Team", "Team_Name", "Team Name"],
+    "Position": ["Position", "Player_Position", "Position_Name", "Position_Code", "Pos"],
+    "Position_Readable": ["Position_Readable", "Readable_Position"],
+    "Age": ["Age", "Player_Age"],
+    "Season": ["Season", "Season_Name", "Seasons"],
+    "FIFA_Rating": ["FIFA_Rating", "FIFA Rating", "Rating", "Overall", "Overall_Rating", "FIFA_Overall"],
+    "Injury": ["Injury", "Injury_Type", "Injury Type", "Injury_Name", "Type_of_Injury"],
+    "Injury_Date": ["Date of Injury", "Date_of_Injury", "Injury_Date", "Injury Date", "Injured_On"],
+    "Return_Date": ["Date of return", "Date_of_Return", "Return_Date", "Return Date", "Returned_On"],
+    "Recovery_Duration_Days": ["Recovery_Duration_Days", "Recovery Duration Days", "Recovery_Days",
+                               "Recovery Days", "Recovery Duration", "Recovery_Duration", "Recovery"],
     "Pre_Injury_Performance": ["Pre_Injury_Performance", "Pre Injury Performance", "Pre_Injury_Rating", "Pre Injury Rating"],
     "Post_Injury_Performance": ["Post_Injury_Performance", "Post Injury Performance", "Post_Injury_Rating", "Post Injury Rating"],
     "Performance_Delta": ["Performance_Delta", "Performance Delta", "Performance_Change", "Performance Change"],
-    "Matches_Missed_Count": ["Matches_Missed_Count", "Matches Missed Count", "Matches_Missed", "Matches Missed", "Absence_Matches_Recorded"],
+    "Matches_Missed_Count": ["Matches_Missed_Count", "Matches Missed Count", "Matches_Missed", "Matches Missed",
+                             "Absence_Matches_Recorded"],
     "Team_Wins_During_Absence": ["Team_Wins_During_Absence", "Team Wins During Absence", "Wins_During_Absence", "Team_Wins"],
-    "Team_Points_During_Absence": ["Team_Points_During_Absence", "Team Points During Absence", "Points_During_Absence", "Team_Points"],
-    "Team_Avg_Goal_Difference": ["Team_Avg_Goal_Difference", "Team Avg Goal Difference", "Avg_GD_During_Absence", "Average_Goal_Difference"],
-    "Position_Readable": ["Position_Readable", "Position Readable", "Readable_Position"],
+    "Team_Points_During_Absence": ["Team_Points_During_Absence", "Team Points During Absence",
+                                   "Points_During_Absence", "Team_Points"],
+    "Team_Avg_Goal_Difference": ["Team_Avg_Goal_Difference", "Team Avg Goal Difference",
+                                 "Avg_GD_During_Absence", "Average_Goal_Difference"],
 }
 
-RESULT_HINTS = ["missed_match_Result", "missed_match_result", "Missed_Match_Result", "Match_Result_During_Absence", "Result_During_Absence"]
-GD_HINTS = ["missed_match_GD", "missed_match_gd", "Missed_Match_GD", "Goal_Difference_During_Absence", "Match_GD_During_Absence"]
-PRE_RATING_HINTS = ["before_injury_Player_rating", "before_injury_player_rating", "Before_Injury_Player_Rating", "pre_injury_player_rating"]
-POST_RATING_HINTS = ["after_injury_Player_rating", "after_injury_player_rating", "After_Injury_Player_Rating", "post_injury_player_rating"]
+WIN_TOKENS = ["win", "w", "won"]
+DRAW_TOKENS = ["draw", "d", "drawn", "tie"]
+LOSS_TOKENS = ["loss", "l", "lost", "lose", "defeat"]
+
+POSITION_MAP = {
+    "GK": "Goalkeeper", "G": "Goalkeeper", "GOALKEEPER": "Goalkeeper",
+    "DF": "Defender", "DEF": "Defender", "D": "Defender", "CB": "Defender", "LB": "Defender",
+    "RB": "Defender", "LWB": "Defender", "RWB": "Defender", "DEFENDER": "Defender",
+    "MF": "Midfielder", "MID": "Midfielder", "M": "Midfielder", "CM": "Midfielder", "CAM": "Midfielder",
+    "CDM": "Midfielder", "LM": "Midfielder", "RM": "Midfielder", "MIDFIELDER": "Midfielder",
+    "FW": "Forward", "FWD": "Forward", "F": "Forward", "ST": "Forward", "CF": "Forward",
+    "LW": "Forward", "RW": "Forward", "FORWARD": "Forward", "STRIKER": "Forward",
+}
 
 
-def find_existing_column(df, aliases):
-    exact = {str(c).strip(): c for c in df.columns}
-    for alias in aliases:
-        if alias in exact:
-            return exact[alias]
-    lowered = {str(c).strip().lower(): c for c in df.columns}
-    for alias in aliases:
-        if alias.lower() in lowered:
-            return lowered[alias.lower()]
+# ============================================================
+# Safe numeric / statistics helpers
+# ============================================================
+def norm_name(name):
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+def label_of(col):
+    return LABELS.get(col, str(col).replace("_", " "))
+
+
+def safe_numeric(values):
+    """Convert Series / array / list / scalar to a float Series. Invalid and infinite values become NaN.
+    Series inputs keep their index."""
+    if values is None:
+        return pd.Series(dtype="float64")
+    if isinstance(values, pd.DataFrame):
+        if values.shape[1] == 0:
+            return pd.Series(dtype="float64")
+        values = values.iloc[:, 0]
+    if isinstance(values, pd.Series):
+        s = values
+    else:
+        try:
+            s = pd.Series(np.asarray(values, dtype=object).ravel())
+        except Exception:
+            return pd.Series(dtype="float64")
+    if s.empty:
+        return pd.Series(dtype="float64", index=s.index)
+    if pd.api.types.is_bool_dtype(s):
+        out = s.astype("float64")
+    elif pd.api.types.is_numeric_dtype(s):
+        out = pd.to_numeric(s, errors="coerce").astype("float64")
+    else:
+        txt = (
+            s.astype(str).str.strip()
+            .str.replace(",", "", regex=False)
+            .str.replace("%", "", regex=False)
+        )
+        direct = pd.to_numeric(txt, errors="coerce")
+        extracted = pd.to_numeric(txt.str.extract(r"([-+]?\d+(?:\.\d+)?)", expand=False), errors="coerce")
+        out = direct.where(direct.notna(), extracted).astype("float64")
+    return out.replace([np.inf, -np.inf], np.nan)
+
+
+def safe_datetime(series):
+    if series is None:
+        return None
+    try:
+        out = pd.to_datetime(series, errors="coerce", format="mixed")
+    except (TypeError, ValueError):
+        out = pd.to_datetime(series, errors="coerce")
+    try:
+        if getattr(out.dt, "tz", None) is not None:
+            out = out.dt.tz_localize(None)
+    except Exception:
+        pass
+    return out
+
+
+def clean_pair(x, y):
+    """Return two aligned float arrays containing only finite paired observations."""
+    xs, ys = safe_numeric(x), safe_numeric(y)
+    empty = np.array([], dtype=float)
+    if xs.empty or ys.empty:
+        return empty, empty
+    if (
+        isinstance(x, pd.Series) and isinstance(y, pd.Series)
+        and xs.index.is_unique and ys.index.is_unique
+    ):
+        pair = pd.concat([xs.rename("x"), ys.rename("y")], axis=1, join="inner")
+    elif len(xs) == len(ys):
+        pair = pd.DataFrame({"x": xs.to_numpy(), "y": ys.to_numpy()})
+    else:
+        return empty, empty
+    xa = pair["x"].to_numpy(dtype=float)
+    ya = pair["y"].to_numpy(dtype=float)
+    mask = np.isfinite(xa) & np.isfinite(ya)
+    return xa[mask], ya[mask]
+
+
+def has_variance(arr):
+    return len(arr) >= 2 and not np.isclose(np.ptp(arr), 0.0, atol=1e-12)
+
+
+def safe_correlation(x, y, min_obs=MIN_OBS):
+    """Pearson r from valid paired observations; None if it cannot be computed."""
+    xa, ya = clean_pair(x, y)
+    if len(xa) < max(2, min_obs) or not has_variance(xa) or not has_variance(ya):
+        return None
+    dx, dy = xa - xa.mean(), ya - ya.mean()
+    denom = np.sqrt(np.sum(dx ** 2) * np.sum(dy ** 2))
+    if not np.isfinite(denom) or denom == 0:
+        return None
+    return float(np.clip(np.sum(dx * dy) / denom, -1.0, 1.0))
+
+
+def safe_regression(x, y, min_obs=MIN_OBS):
+    """Least-squares y = mx + c from valid pairs; None if not computable."""
+    xa, ya = clean_pair(x, y)
+    if len(xa) < max(2, min_obs) or not has_variance(xa) or not has_variance(ya):
+        return None
+    r = safe_correlation(xa, ya, min_obs=min_obs)
+    if r is None:
+        return None
+    dx = xa - xa.mean()
+    sxx = float(np.sum(dx ** 2))
+    if sxx == 0:
+        return None
+    slope = float(np.sum(dx * (ya - ya.mean())) / sxx)
+    intercept = float(ya.mean() - slope * xa.mean())
+    return {"slope": slope, "intercept": intercept, "r": r, "r2": r * r,
+            "n": int(len(xa)), "x": xa, "y": ya}
+
+
+def confidence_interval_mean(values):
+    """Approximate 95% CI for a mean (normal critical value 1.96)."""
+    v = safe_numeric(values).dropna()
+    if len(v) < 2:
+        return np.nan, np.nan
+    se = v.std(ddof=1) / np.sqrt(len(v))
+    if not np.isfinite(se):
+        return np.nan, np.nan
+    return float(v.mean() - 1.96 * se), float(v.mean() + 1.96 * se)
+
+
+def strength_word(r):
+    a = abs(r)
+    if a < 0.1:
+        return "negligible"
+    if a < 0.3:
+        return "weak"
+    if a < 0.5:
+        return "moderate"
+    if a < 0.7:
+        return "strong"
+    return "very strong"
+
+
+def interpret(res, x_label, y_label):
+    if res is None:
+        return NO_DATA
+    r = res["r"]
+    if abs(r) < 0.1:
+        return (f"r = {r:.3f}: there is a negligible linear association between {x_label.lower()} and "
+                f"{y_label.lower()} in this data (association only, not causation).")
+    direction = "positive" if r > 0 else "negative"
+    return (f"r = {r:.3f}: a {strength_word(r)} {direction} linear association between {x_label.lower()} and "
+            f"{y_label.lower()}; the model explains {res['r2']:.1%} of the variation in Y "
+            f"(association only, not causation).")
+
+
+def fmt(value, spec=".2f", suffix="", signed=False):
+    try:
+        if value is None or pd.isna(value):
+            return "N/A"
+        return format(float(value), ("+" if signed else "") + spec) + suffix
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+# ============================================================
+# Data preparation (silent; original CSV is never modified)
+# ============================================================
+def resolve_column(df, aliases):
+    mapping = {}
+    for c in df.columns:
+        mapping.setdefault(norm_name(c), c)
+    for a in aliases:
+        n = norm_name(a)
+        if n in mapping:
+            return mapping[n]
     return None
 
 
-def find_hint_columns(df, hints):
-    found = []
-    for col in df.columns:
-        low = str(col).lower()
-        if any(h.lower() in low for h in hints):
-            found.append(col)
-    return found
+ALIAS_NORMS = {norm_name(a) for lst in ALIASES.values() for a in lst}
 
 
-def numeric_series(series):
+def hint_columns(df, phase_tokens, metric_tokens):
+    cols = []
+    for c in df.columns:
+        n = norm_name(c)
+        if n in ALIAS_NORMS:
+            continue
+        if any(t in n for t in phase_tokens) and any(t in n for t in metric_tokens):
+            cols.append(c)
+    return cols
+
+
+def clean_text(series, default, index):
     if series is None:
-        return pd.Series(dtype=float)
-    if pd.api.types.is_numeric_dtype(series):
-        return pd.to_numeric(series, errors="coerce")
-    extracted = (
-        series.astype(str)
-        .str.replace(",", "", regex=False)
-        .str.replace("%", "", regex=False)
-        .str.extract(r"(-?\d+(?:\.\d+)?)")[0]
-    )
-    return pd.to_numeric(extracted, errors="coerce")
-
-
-def first_numeric_from_columns(df, columns):
-    if not columns:
-        return pd.Series(np.nan, index=df.index, dtype=float)
-    values = pd.concat([numeric_series(df[c]) for c in columns], axis=1)
-    return values.mean(axis=1, skipna=True)
+        return pd.Series(default, index=index, dtype=object)
+    t = series.astype(str).str.strip()
+    bad = t.str.lower().isin(MISSING_TEXT) | series.isna()
+    return t.where(~bad, default)
 
 
 def clean_position(value):
-    if pd.isna(value):
-        return "Unknown"
     text = str(value).strip()
-    mapping = {
-        "GK": "Goalkeeper", "G": "Goalkeeper",
-        "DF": "Defender", "D": "Defender", "CB": "Defender", "LB": "Defender", "RB": "Defender", "LWB": "Defender", "RWB": "Defender",
-        "MF": "Midfielder", "M": "Midfielder", "CM": "Midfielder", "CAM": "Midfielder", "CDM": "Midfielder", "LM": "Midfielder", "RM": "Midfielder",
-        "FW": "Forward", "F": "Forward", "ST": "Forward", "CF": "Forward", "LW": "Forward", "RW": "Forward",
-    }
-    return mapping.get(text.upper(), text.title())
+    if text.lower() in MISSING_TEXT or text == "Unknown":
+        return "Unknown"
+    parts = [p.strip() for p in re.split(r"[,/;]+", text) if p.strip()]
+    mapped = [POSITION_MAP.get(p.upper(), p.title()) for p in parts]
+    seen = []
+    for m in mapped:
+        if m not in seen:
+            seen.append(m)
+    return " / ".join(seen) if seen else "Unknown"
 
 
 def injury_family(value):
     text = str(value).strip().lower()
-    if text in {"", "nan", "none"}:
+    if text in {"", "nan", "none", "unknown", "unknown injury"}:
         return "Unknown"
-    if "hamstring" in text: return "Hamstring"
-    if "knee" in text: return "Knee"
-    if "ankle" in text: return "Ankle"
-    if "calf" in text: return "Calf"
-    if "groin" in text: return "Groin"
-    if "muscle" in text: return "Muscle"
-    if "hip" in text: return "Hip"
-    if "back" in text: return "Back"
-    if "shoulder" in text: return "Shoulder"
-    if "foot" in text: return "Foot"
-    if "ill" in text or "coronavirus" in text or "flu" in text: return "Illness"
-    if "knock" in text or "bruise" in text: return "Knock / Bruise"
-    if "fracture" in text or "break" in text: return "Fracture"
-    if "ligament" in text: return "Ligament"
-    if "tendon" in text: return "Tendon"
-    return str(value).strip().title()
+    rules = [
+        ("hamstring", "Hamstring"), ("knee", "Knee"), ("ankle", "Ankle"), ("calf", "Calf"),
+        ("groin", "Groin"), ("thigh", "Thigh"), ("achilles", "Achilles"), ("hip", "Hip"),
+        ("back", "Back"), ("shoulder", "Shoulder"), ("foot", "Foot"), ("concussion", "Concussion"),
+        ("fracture", "Fracture"), ("break", "Fracture"), ("ligament", "Ligament"), ("tendon", "Tendon"),
+        ("muscle", "Muscle"), ("knock", "Knock / Bruise"), ("bruise", "Knock / Bruise"),
+    ]
+    for key, name in rules:
+        if key in text:
+            return name
+    if re.search(r"\bill|coronavirus|covid|\bflu\b|virus", text):
+        return "Illness"
+    return text.title()
 
 
-def derive_results(df, result_cols):
-    if not result_cols:
-        nan = pd.Series(np.nan, index=df.index, dtype=float)
+def result_summary(df, cols):
+    """Wins, points and number of recorded match results from result columns (NaN when none recorded)."""
+    nan = pd.Series(np.nan, index=df.index, dtype="float64")
+    if not cols:
         return nan.copy(), nan.copy(), nan.copy()
-    matrix = df[result_cols].astype(str).apply(lambda c: c.str.strip().str.lower())
-    observed = matrix.replace({"nan": np.nan, "none": np.nan}).notna().sum(axis=1).astype(float)
-    wins = matrix.eq("win").sum(axis=1).astype(float).where(observed > 0, np.nan)
-    draws = matrix.eq("draw").sum(axis=1).astype(float)
-    points = ((wins * 3) + draws).where(observed > 0, np.nan)
-    matches = observed.where(observed > 0, np.nan)
-    return wins, points, matches
+    vals = df[cols].apply(lambda c: c.astype(str).str.strip().str.lower())
+    win = vals.isin(WIN_TOKENS)
+    draw = vals.isin(DRAW_TOKENS)
+    loss = vals.isin(LOSS_TOKENS)
+    observed = (win | draw | loss).sum(axis=1).astype("float64")
+    wins = win.sum(axis=1).astype("float64")
+    draws = draw.sum(axis=1).astype("float64")
+    valid = observed > 0
+    return wins.where(valid), (3 * wins + draws).where(valid), observed.where(valid)
 
 
-def derive_goal_difference(df, gd_cols):
-    if not gd_cols:
-        return pd.Series(np.nan, index=df.index, dtype=float)
-    values = pd.concat([numeric_series(df[c]) for c in gd_cols], axis=1)
-    return values.mean(axis=1, skipna=True)
+def mean_of_columns(df, cols):
+    if not cols:
+        return pd.Series(np.nan, index=df.index, dtype="float64")
+    return pd.concat([safe_numeric(df[c]) for c in cols], axis=1).mean(axis=1, skipna=True)
+
+
+def count_of_columns(df, cols):
+    if not cols:
+        return pd.Series(np.nan, index=df.index, dtype="float64")
+    n = pd.concat([safe_numeric(df[c]) for c in cols], axis=1).notna().sum(axis=1).astype("float64")
+    return n.where(n > 0)
+
+
+def prepare_data(raw):
+    raw = raw.copy()
+    raw.columns = [str(c).strip() for c in raw.columns]
+    raw = raw.loc[:, ~raw.columns.duplicated()]
+    raw = raw.dropna(how="all").reset_index(drop=True)
+    if raw.empty:
+        return None
+    idx = raw.index
+    nan_series = pd.Series(np.nan, index=idx, dtype="float64")
+
+    def source(key):
+        col = resolve_column(raw, ALIASES[key])
+        return raw[col] if col is not None else None
+
+    def numeric(key):
+        s = source(key)
+        return safe_numeric(s) if s is not None else nan_series.copy()
+
+    out = pd.DataFrame(index=idx)
+    out["Player_Name"] = clean_text(source("Player_Name"), "Unknown Player", idx)
+    out["Club_Name"] = clean_text(source("Club_Name"), "Unknown Club", idx)
+
+    position = clean_text(source("Position"), "Unknown", idx)
+    readable = position.map(clean_position)
+    readable_src = source("Position_Readable")
+    if readable_src is not None:
+        rs = clean_text(readable_src, "", idx)
+        readable = rs.where(rs != "", readable)
+    out["Position"] = position
+    out["Position_Readable"] = readable
+
+    injury = clean_text(source("Injury"), "Unknown injury", idx)
+    out["Injury"] = injury
+    out["Injury_Family"] = injury.map(injury_family)
+
+    out["Age"] = numeric("Age")
+    out["FIFA_Rating"] = numeric("FIFA_Rating")
+
+    # Dates and recovery duration.
+    inj_src, ret_src = source("Injury_Date"), source("Return_Date")
+    inj = safe_datetime(inj_src) if inj_src is not None else pd.Series(pd.NaT, index=idx, dtype="datetime64[ns]")
+    ret = safe_datetime(ret_src) if ret_src is not None else pd.Series(pd.NaT, index=idx, dtype="datetime64[ns]")
+    out["Injury_Date"] = inj
+    out["Return_Date"] = ret
+    from_dates = (ret - inj).dt.days.astype("float64")
+    recovery = numeric("Recovery_Duration_Days")
+    recovery = recovery.where(recovery.notna(), from_dates)
+    out["Recovery_Duration_Days"] = recovery.where(recovery >= 0)
+
+    # Season: use the dataset's season; otherwise derive from the injury date (July start).
+    season = clean_text(source("Season"), "Unknown", idx)
+    if (season == "Unknown").all() and inj.notna().any():
+        labels = pd.Series("Unknown", index=idx, dtype=object)
+        ok = inj.notna()
+        start = inj.dt.year - (inj.dt.month < 7).astype("float64")
+        labels[ok] = [f"{int(y)}/{(int(y) + 1) % 100:02d}" for y in start[ok]]
+        season = labels
+    out["Season"] = season
+    out["Injury_Month"] = inj.dt.month
+    out["Injury_Month_Name"] = inj.dt.month_name()
+    out["Injury_Year"] = inj.dt.year
+
+    # Performance.
+    exclude_perf = []
+    pre_cols = hint_columns(raw, ["beforeinjury", "preinjury"], ["rating", "performance"])
+    post_cols = hint_columns(raw, ["afterinjury", "postinjury"], ["rating", "performance"])
+    pre = numeric("Pre_Injury_Performance")
+    post = numeric("Post_Injury_Performance")
+    pre = pre.where(pre.notna(), mean_of_columns(raw, pre_cols))
+    post = post.where(post.notna(), mean_of_columns(raw, post_cols))
+    delta = post - pre
+    delta = delta.where(delta.notna(), numeric("Performance_Delta"))
+    out["Pre_Injury_Performance"] = pre
+    out["Post_Injury_Performance"] = post
+    out["Performance_Delta"] = delta
+    out["Post_Pre_Change_%"] = (delta / pre * 100).where(pre.abs() > 0)
+    outcome = pd.Series(
+        np.select([delta > 0.05, delta < -0.05, delta.notna()], ["Improved", "Declined", "Little / no change"], default=""),
+        index=idx, dtype=object,
+    )
+    out["Performance_Outcome"] = outcome.replace("", np.nan)
+
+    # Team results during absence.
+    result_cols = hint_columns(raw, ["missedmatch"], ["result"])
+    gd_cols = hint_columns(raw, ["missedmatch"], ["gd", "goaldifference"])
+    wins_d, points_d, matches_d = result_summary(raw, result_cols)
+    if not result_cols:
+        matches_d = count_of_columns(raw, gd_cols)
+
+    wins = numeric("Team_Wins_During_Absence")
+    points = numeric("Team_Points_During_Absence")
+    matches = numeric("Matches_Missed_Count")
+    gd = numeric("Team_Avg_Goal_Difference")
+    wins = wins.where(wins.notna(), wins_d)
+    points = points.where(points.notna(), points_d)
+    matches = matches.where(matches.notna(), matches_d).where(lambda s: s >= 0)
+    gd = gd.where(gd.notna(), mean_of_columns(raw, gd_cols))
+
+    out["Matches_Missed_Count"] = matches
+    out["Team_Wins_During_Absence"] = wins
+    out["Team_Points_During_Absence"] = points
+    out["Team_Avg_Goal_Difference"] = gd
+    win_pct = (wins / matches * 100).where(matches > 0)
+    out["Team_Win_Pct"] = win_pct.where((win_pct >= 0) & (win_pct <= 100))
+    out["Points_Per_Missed_Match"] = (points / matches).where(matches > 0)
+
+    return out
+
+
+def read_csv_bytes(file_bytes):
+    last = None
+    for enc in ("utf-8-sig", "latin-1"):
+        for kwargs in ({"low_memory": False}, {"sep": None, "engine": "python"}):
+            try:
+                return pd.read_csv(BytesIO(file_bytes), encoding=enc, na_values=NA_TOKENS, **kwargs), None
+            except UnicodeDecodeError as exc:
+                last = exc
+                break
+            except (pd.errors.ParserError, pd.errors.EmptyDataError, ValueError) as exc:
+                last = exc
+                continue
+    return None, f"Could not read the CSV ({last})."
 
 
 @st.cache_data(show_spinner=False)
-def load_csv_data_v3(file_bytes=None):
-    if file_bytes is not None:
+def load_dataset(file_bytes):
+    raw, err = read_csv_bytes(file_bytes)
+    if err:
+        return None, err
+    prepared = prepare_data(raw)
+    if prepared is None or prepared.empty:
+        return None, "The CSV contains no usable rows."
+    return prepared, None
+
+
+def find_default_csv_bytes():
+    try:
+        base = Path(__file__).resolve().parent
+    except NameError:
+        base = Path(".")
+    candidates = [base / DEFAULT_CSV_NAME] + sorted(base.glob("*.csv"))
+    for p in candidates:
         try:
-            data = pd.read_csv(BytesIO(file_bytes))
-        except Exception:
-            try:
-                data = pd.read_csv(BytesIO(file_bytes), encoding="latin-1")
-            except Exception as exc:
-                return None, f"Could not read the CSV: {exc}"
-    elif DEFAULT_FILE.exists():
-        try:
-            data = pd.read_csv(DEFAULT_FILE)
-        except Exception as exc:
-            return None, f"Could not read the CSV in the repository: {exc}"
-    else:
-        return None, "CSV not found. Upload the football injury CSV from the sidebar."
-
-    data = data.copy()
-    data.columns = [str(c).strip() for c in data.columns]
-
-    # Internally map alternate source names to the analytical names expected by the dashboard.
-    for target, aliases in ALIASES.items():
-        source = find_existing_column(data, aliases)
-        if target not in data.columns and source is not None:
-            data[target] = data[source]
-
-    # Safe defaults allow the dashboard to open even when optional fields are absent.
-    defaults = {
-        "Player_Name": "Unknown Player", "Club_Name": "Unknown Club", "Position": "Unknown",
-        "Age": np.nan, "Season": "Unknown", "FIFA_Rating": np.nan, "Injury": "Unknown injury",
-        "Date of Injury": pd.NaT, "Date of return": pd.NaT, "Recovery_Duration_Days": np.nan,
-        "Pre_Injury_Performance": np.nan, "Post_Injury_Performance": np.nan, "Performance_Delta": np.nan,
-        "Matches_Missed_Count": np.nan, "Team_Wins_During_Absence": np.nan,
-        "Team_Points_During_Absence": np.nan, "Team_Avg_Goal_Difference": np.nan,
-        "Position_Readable": "Unknown",
-    }
-    for col, default in defaults.items():
-        if col not in data.columns:
-            data[col] = default
-
-    data["Date of Injury"] = pd.to_datetime(data["Date of Injury"], errors="coerce")
-    data["Date of return"] = pd.to_datetime(data["Date of return"], errors="coerce")
-
-    for col in ["Age", "FIFA_Rating", "Pre_Injury_Performance", "Post_Injury_Performance", "Performance_Delta", "Matches_Missed_Count", "Team_Wins_During_Absence", "Team_Points_During_Absence", "Team_Avg_Goal_Difference"]:
-        data[col] = numeric_series(data[col])
-
-    pre_cols = find_hint_columns(data, PRE_RATING_HINTS)
-    post_cols = find_hint_columns(data, POST_RATING_HINTS)
-    calculated_pre = first_numeric_from_columns(data, pre_cols)
-    calculated_post = first_numeric_from_columns(data, post_cols)
-
-    data["Pre_Injury_Performance"] = data["Pre_Injury_Performance"].where(data["Pre_Injury_Performance"].notna(), calculated_pre)
-    data["Post_Injury_Performance"] = data["Post_Injury_Performance"].where(data["Post_Injury_Performance"].notna(), calculated_post)
-
-    calculated_delta = data["Post_Injury_Performance"] - data["Pre_Injury_Performance"]
-    data["Performance_Delta"] = data["Performance_Delta"].where(data["Performance_Delta"].notna(), calculated_delta)
-
-    recovery_field = numeric_series(data["Recovery_Duration_Days"])
-    recovery_dates = (data["Date of return"] - data["Date of Injury"]).dt.days.astype(float)
-    data["Recovery_Days"] = recovery_field.where(recovery_field.notna(), recovery_dates)
-    data.loc[data["Recovery_Days"] < 0, "Recovery_Days"] = np.nan
-
-    result_cols = find_hint_columns(data, RESULT_HINTS)
-    gd_cols = find_hint_columns(data, GD_HINTS)
-    wins, points, matches = derive_results(data, result_cols)
-
-    data["Team_Wins_During_Absence"] = data["Team_Wins_During_Absence"].where(data["Team_Wins_During_Absence"].notna(), wins)
-    data["Team_Points_During_Absence"] = data["Team_Points_During_Absence"].where(data["Team_Points_During_Absence"].notna(), points)
-    data["Matches_Missed_Count"] = data["Matches_Missed_Count"].where(data["Matches_Missed_Count"].notna(), matches)
-    data["Team_Avg_Goal_Difference"] = data["Team_Avg_Goal_Difference"].where(data["Team_Avg_Goal_Difference"].notna(), derive_goal_difference(data, gd_cols))
-
-    # Preserve a real Position_Readable column if the source already contains one.
-    if find_existing_column(data, ALIASES["Position_Readable"]) is not None:
-        existing_readable = find_existing_column(data, ALIASES["Position_Readable"])
-        data["Position_Readable"] = data[existing_readable].fillna(data["Position"].map(clean_position))
-    else:
-        data["Position_Readable"] = data["Position"].map(clean_position)
-
-    data["Player_Name"] = data["Player_Name"].fillna("Unknown Player").astype(str).str.strip()
-    data["Club_Name"] = data["Club_Name"].fillna("Unknown Club").astype(str).str.strip()
-    data["Injury"] = data["Injury"].fillna("Unknown injury").astype(str).str.strip()
-    data["Season"] = data["Season"].fillna("Unknown").astype(str).str.strip()
-
-    data["Injury_Clean"] = data["Injury"].astype(str).str.strip().str.lower().str.replace(r"\s+", " ", regex=True)
-    data["Injury_Family"] = data["Injury_Clean"].map(injury_family)
-
-    data["Post_Pre_Change_%"] = np.where(
-        data["Pre_Injury_Performance"].abs() > 0,
-        data["Performance_Delta"] / data["Pre_Injury_Performance"] * 100,
-        np.nan,
-    )
-    data["Performance_Outcome"] = np.select(
-        [data["Performance_Delta"] > 0.05, data["Performance_Delta"] < -0.05],
-        ["Improved", "Declined"],
-        default="Little / no change",
-    )
-    data["Points_Per_Missed_Match"] = np.where(
-        data["Matches_Missed_Count"] > 0,
-        data["Team_Points_During_Absence"] / data["Matches_Missed_Count"],
-        np.nan,
-    )
-    data["Injury_Month"] = data["Date of Injury"].dt.month
-    data["Injury_Month_Name"] = data["Date of Injury"].dt.month_name()
-    data["Injury_Year"] = data["Date of Injury"].dt.year
-
-    # Remove rows that are entirely unusable for the dashboard.
-    usable = data[["Player_Name", "Club_Name", "Injury", "Season"]].notna().any(axis=1)
-    data = data.loc[usable].copy()
-
-    return data, None
-
-# -----------------------------
-# Mathematical functions
-# -----------------------------
-def pearson_corr(a, b):
-    """Pearson correlation that safely accepts Series, lists and NumPy arrays."""
-    x = pd.to_numeric(a, errors="coerce").to_numpy(dtype=float)
-    y = pd.to_numeric(b, errors="coerce").to_numpy(dtype=float)
-
-    if x.shape != y.shape:
-        return np.nan
-
-    mask = np.isfinite(x) & np.isfinite(y)
-    if int(mask.sum()) < 3:
-        return np.nan
-
-    x = x[mask]
-    y = y[mask]
-
-    if np.isclose(np.std(x), 0) or np.isclose(np.std(y), 0):
-        return np.nan
-
-    return float(np.corrcoef(x, y)[0, 1])
-
-def simple_regression(x, y):
-    """Least-squares simple linear regression: y = mx + c."""
-    x = pd.to_numeric(x, errors="coerce")
-    y = pd.to_numeric(y, errors="coerce")
-
-    mask = x.notna() & y.notna()
-    x = x[mask].to_numpy(dtype=float)
-    y = y[mask].to_numpy(dtype=float)
-
-    if len(x) < 3 or np.isclose(np.var(x), 0):
-        return None
-
-    m, c = np.polyfit(x, y, 1)
-    y_hat = m * x + c
-
-    ss_res = np.sum((y - y_hat) ** 2)
-    ss_tot = np.sum((y - np.mean(y)) ** 2)
-
-    r2 = np.nan if np.isclose(ss_tot, 0) else 1 - ss_res / ss_tot
-    r = pearson_corr(x, y)
-
-    return {
-        "slope": float(m),
-        "intercept": float(c),
-        "r": float(r),
-        "r2": float(r2),
-        "n": int(len(x)),
-    }
+            if p.is_file():
+                return p.read_bytes()
+        except OSError:
+            continue
+    return None
 
 
-def confidence_interval_mean(series):
-    """
-    Approximate 95% CI for a mean using 1.96 as the normal critical value.
-    This is intentionally dependency-free.
-    """
-    values = pd.to_numeric(series, errors="coerce").dropna()
-    n = len(values)
-
-    if n < 2:
-        return np.nan, np.nan
-
-    mean = values.mean()
-    standard_error = values.std(ddof=1) / np.sqrt(n)
-    margin = 1.96 * standard_error
-
-    return mean - margin, mean + margin
-
-
-def make_corr_matrix(data):
-    preferred = [
-        "Age", "FIFA_Rating", "Recovery_Days", "Pre_Injury_Performance",
-        "Post_Injury_Performance", "Performance_Delta", "Matches_Missed_Count",
-        "Team_Wins_During_Absence", "Team_Points_During_Absence",
-        "Team_Avg_Goal_Difference",
-    ]
-    cols = [c for c in preferred if c in data.columns and data[c].notna().sum() >= 3 and data[c].nunique(dropna=True) >= 2]
-    return data[cols].corr(numeric_only=True) if len(cols) >= 2 else pd.DataFrame()
-
+# ============================================================
+# UI helpers
+# ============================================================
 def metric_card(label, value, help_text=""):
     st.markdown(
         f"""
         <div class="metric-card">
-            <div class="metric-label">{label}</div>
-            <div class="metric-value">{value}</div>
-            <div class="metric-help">{help_text}</div>
+            <div class="metric-label">{html.escape(str(label))}</div>
+            <div class="metric-value">{html.escape(str(value))}</div>
+            <div class="metric-help">{html.escape(str(help_text))}</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
 
-def add_regression_line(fig, x, result, name="Least-squares line"):
-    x_clean = pd.to_numeric(x, errors="coerce").dropna()
-
-    if x_clean.empty:
-        return fig
-
-    x_line = np.linspace(x_clean.min(), x_clean.max(), 100)
-    y_line = result["slope"] * x_line + result["intercept"]
-
-    fig.add_trace(
-        go.Scatter(
-            x=x_line,
-            y=y_line,
-            mode="lines",
-            name=name,
-            line=dict(width=3),
-        )
-    )
-
+def style(fig, height=430):
+    fig.update_layout(template="plotly_dark", height=height, margin=dict(l=10, r=10, t=55, b=10))
     return fig
 
 
-# -----------------------------
-# Sidebar / data source
-# -----------------------------
-st.sidebar.markdown("## ⚽ FootLens")
-st.sidebar.caption(
-    "Football Injury Analytics — mathematical analysis, "
-    "visualisation and evidence-based interpretation."
+def safe_plot(builder, key, message=NO_DATA):
+    """Build and render a Plotly figure; show a friendly message instead of raising."""
+    try:
+        fig = builder()
+        if fig is None:
+            st.info(message)
+            return False
+        st.plotly_chart(fig, key=key)
+        return True
+    except Exception:
+        logger.exception("Chart '%s' could not be drawn", key)
+        st.info(message)
+        return False
+
+
+def numeric_frame(df, cols):
+    data = {c: safe_numeric(df[c]) for c in cols if c in df.columns}
+    if not data:
+        return pd.DataFrame()
+    return pd.DataFrame(data).dropna(axis=1, how="all")
+
+
+def available_numeric(df, cols):
+    nf = numeric_frame(df, cols)
+    return [c for c in nf.columns if nf[c].count() >= MIN_OBS and nf[c].nunique() >= 2]
+
+
+def valid_pairs(df, x, y, extra=()):
+    if df is None or df.empty or x == y or x not in df.columns or y not in df.columns:
+        return pd.DataFrame()
+    cols = []
+    for c in [x, y, *extra]:
+        if c in df.columns and c not in cols:
+            cols.append(c)
+    d = df[cols].copy()
+    d[x] = safe_numeric(d[x])
+    d[y] = safe_numeric(d[y])
+    return d.dropna(subset=[x, y])
+
+
+def group_summary(df, group_col, value_col, min_n):
+    if df is None or df.empty or group_col not in df.columns or value_col not in df.columns:
+        return pd.DataFrame()
+    d = pd.DataFrame({"Group": df[group_col].astype(str), "Value": safe_numeric(df[value_col])}).dropna()
+    d = d[~d["Group"].isin(UNKNOWN_LABELS)]
+    if d.empty:
+        return pd.DataFrame()
+    g = d.groupby("Group")["Value"].agg(["count", "mean", "median"]).reset_index()
+    g.columns = [group_col, "Records", "Mean", "Median"]
+    return g[g["Records"] >= min_n]
+
+
+def bar_counts(df, col, title, top=None, horizontal=True, sort_index=False):
+    if df is None or df.empty or col not in df.columns:
+        return None
+    counts = df[col].dropna().astype(str)
+    counts = counts[~counts.isin(UNKNOWN_LABELS)].value_counts()
+    if counts.empty:
+        return None
+    if sort_index:
+        counts = counts.sort_index()
+    elif top:
+        counts = counts.head(top)
+    cdf = counts.rename_axis("Label").reset_index(name="Count")
+    if horizontal:
+        fig = px.bar(cdf.sort_values("Count"), x="Count", y="Label", orientation="h", title=title)
+        fig.update_layout(yaxis_title="", xaxis_title="Injury records")
+    else:
+        fig = px.bar(cdf, x="Label", y="Count", title=title)
+        fig.update_xaxes(type="category")
+        fig.update_layout(xaxis_title="", yaxis_title="Injury records")
+    return style(fig)
+
+
+def add_regression_line(fig, res, name="Least-squares line"):
+    xa = res["x"]
+    x_line = np.linspace(float(xa.min()), float(xa.max()), 100)
+    fig.add_trace(go.Scatter(x=x_line, y=res["slope"] * x_line + res["intercept"],
+                             mode="lines", name=name, line=dict(width=3)))
+    return fig
+
+
+def equation_text(res):
+    sign = "+" if res["intercept"] >= 0 else "−"
+    return f"ŷ = {res['slope']:.4f}x {sign} {abs(res['intercept']):.3f}"
+
+
+def relationship_panel(df, x, y, key, detailed=False):
+    """Scatter + least-squares line + statistics for two numeric variables. Never raises."""
+    d = valid_pairs(df, x, y, HOVER_COLS)
+    res = safe_regression(d[x], d[y]) if not d.empty else None
+    if res is None:
+        st.info(NO_DATA)
+        return None
+    xl, yl = label_of(x), label_of(y)
+
+    if detailed:
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            metric_card("Slope m", f"{res['slope']:.4f}", "Change in Y per +1 X")
+        with c2:
+            metric_card("Intercept c", f"{res['intercept']:.3f}", "Estimated Y at X = 0")
+        with c3:
+            metric_card("Correlation r", f"{res['r']:.3f}", "Direction + strength")
+        with c4:
+            metric_card("R²", f"{res['r2']:.3f}", f"n = {res['n']}")
+        st.markdown(f'<div class="formula">{equation_text(res)}   (y = mx + c)</div>', unsafe_allow_html=True)
+    else:
+        st.write(f"**Pearson r = {res['r']:.3f}**, R² = {res['r2']:.3f}, n = {res['n']} valid pairs. "
+                 f"Line: `{equation_text(res)}`")
+
+    def build():
+        hover = [c for c in HOVER_COLS if c in d.columns]
+        fig = px.scatter(d, x=x, y=y, hover_data=hover, opacity=0.7,
+                         labels={x: xl, y: yl}, title=f"{yl} vs {xl}")
+        add_regression_line(fig, res)
+        return style(fig, 480)
+
+    safe_plot(build, key=f"{key}_scatter")
+    st.markdown(f'<div class="note">{html.escape(interpret(res, xl, yl))}</div>', unsafe_allow_html=True)
+    if res["n"] < 10:
+        st.caption("Small sample: treat this result with caution.")
+
+    if detailed:
+        st.markdown("#### Example model predictions")
+        table = d[[c for c in [x, y, "Player_Name", "Injury_Family"] if c in d.columns]].copy()
+        table["Predicted"] = res["slope"] * table[x] + res["intercept"]
+        table["Residual"] = table[y] - table["Predicted"]
+        st.dataframe(table.head(20).round(3))
+    return res
+
+
+# ============================================================
+# Header
+# ============================================================
+st.markdown(
+    """
+    <div class="hero">
+        <h1>⚽ FootLens</h1>
+        <p>Football Injury Intelligence &amp; Analytics — descriptive statistics, probability,
+        correlation, regression, performance comparison and evidence-based conclusions.</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
+
+# ============================================================
+# Sidebar: data source + filters
+# ============================================================
+st.sidebar.markdown("## ⚽ FootLens")
+st.sidebar.caption("Football Injury Analytics — mathematical analysis, visualisation and evidence-based interpretation.")
 
 uploaded = st.sidebar.file_uploader(
     "Upload cleaned CSV",
     type=["csv"],
-    help=(
-        "Upload footlens_cleaned_injuries.csv, or keep the CSV "
-        "in the same GitHub folder as app.py."
-    ),
+    help="Upload footlens_cleaned_injuries.csv, or keep the CSV in the same folder as app.py.",
 )
 
-data, load_error = load_csv_data_v3(uploaded.getvalue() if uploaded is not None else None)
+file_bytes = uploaded.getvalue() if uploaded is not None else find_default_csv_bytes()
+if file_bytes is None:
+    st.info("Upload the FootLens CSV from the sidebar to begin.")
+    st.stop()
 
-if load_error:
-    st.error(load_error)
+data, load_error = load_dataset(file_bytes)
+if load_error or data is None:
+    st.error(load_error or "The dataset could not be loaded.")
     st.stop()
 
 st.sidebar.markdown("---")
 st.sidebar.markdown("### Filters")
 
-seasons = sorted(data["Season"].dropna().unique().tolist())
-clubs = sorted(data["Club_Name"].dropna().unique().tolist())
-positions = sorted(data["Position_Readable"].dropna().unique().tolist())
-injuries = sorted(data["Injury_Family"].dropna().unique().tolist())
 
-selected_seasons = st.sidebar.multiselect(
-    "Season",
-    seasons,
-    default=seasons,
-)
+def multiselect_filter(label, col):
+    options = sorted(data[col].dropna().astype(str).unique().tolist())
+    return st.sidebar.multiselect(label, options, default=options)
 
-selected_clubs = st.sidebar.multiselect(
-    "Club",
-    clubs,
-    default=clubs,
-)
 
-selected_positions = st.sidebar.multiselect(
-    "Position",
-    positions,
-    default=positions,
-)
+sel_seasons = multiselect_filter("Season", "Season")
+sel_clubs = multiselect_filter("Club", "Club_Name")
+sel_positions = multiselect_filter("Position", "Position_Readable")
+sel_injuries = multiselect_filter("Injury type", "Injury_Family")
 
-selected_injuries = st.sidebar.multiselect(
-    "Injury family",
-    injuries,
-    default=injuries,
-)
-
-valid_age = data["Age"].dropna()
-if valid_age.empty:
-    age_min, age_max = 0, 100
+age_valid = data["Age"].dropna()
+if age_valid.empty:
+    age_range = None
 else:
-    age_min = int(np.floor(valid_age.min()))
-    age_max = int(np.ceil(valid_age.max()))
+    a_min, a_max = int(np.floor(age_valid.min())), int(np.ceil(age_valid.max()))
+    age_range = (a_min, a_max) if a_min == a_max else st.sidebar.slider("Age range", a_min, a_max, (a_min, a_max))
 
-if age_min == age_max:
-    age_range = (age_min, age_max)
+rec_valid = data["Recovery_Duration_Days"].dropna()
+if rec_valid.empty:
+    rec_range = None
 else:
-    age_range = st.sidebar.slider(
-        "Age range",
-        age_min,
-        age_max,
-        (age_min, age_max),
-    )
+    r_min, r_max = int(np.floor(rec_valid.min())), int(np.ceil(rec_valid.max()))
+    rec_range = (r_min, r_max) if r_min == r_max else st.sidebar.slider(
+        "Recovery duration (days)", r_min, r_max, (r_min, r_max))
 
-valid_recovery = data["Recovery_Days"].dropna()
-if valid_recovery.empty:
-    recovery_min, recovery_max = 0, 365
-else:
-    recovery_min = int(np.floor(valid_recovery.min()))
-    recovery_max = int(np.ceil(valid_recovery.max()))
-
-if recovery_min == recovery_max:
-    recovery_range = (recovery_min, recovery_max)
-else:
-    recovery_range = st.sidebar.slider(
-        "Recovery duration (days)",
-        recovery_min,
-        recovery_max,
-        (recovery_min, recovery_max),
-    )
-
-filtered = data[
-    data["Season"].isin(selected_seasons)
-    & data["Club_Name"].isin(selected_clubs)
-    & data["Position_Readable"].isin(selected_positions)
-    & data["Injury_Family"].isin(selected_injuries)
-].copy()
-
-filtered = filtered[
-    filtered["Age"].isna()
-    | filtered["Age"].between(age_range[0], age_range[1])
-].copy()
-
-filtered = filtered[
-    filtered["Recovery_Days"].isna()
-    | filtered["Recovery_Days"].between(recovery_range[0], recovery_range[1])
-].copy()
+mask = (
+    data["Season"].isin(sel_seasons)
+    & data["Club_Name"].isin(sel_clubs)
+    & data["Position_Readable"].isin(sel_positions)
+    & data["Injury_Family"].isin(sel_injuries)
+)
+if age_range is not None:
+    mask &= data["Age"].isna() | data["Age"].between(age_range[0], age_range[1])
+if rec_range is not None:
+    mask &= data["Recovery_Duration_Days"].isna() | data["Recovery_Duration_Days"].between(rec_range[0], rec_range[1])
+filtered = data.loc[mask].copy()
 
 st.sidebar.markdown("---")
 st.sidebar.markdown("### Dataset")
 st.sidebar.write(f"Rows loaded: **{len(data):,}**")
 st.sidebar.write(f"Rows after filters: **{len(filtered):,}**")
 
-# -----------------------------
-# Header
-# -----------------------------
-st.markdown(
-    """
-    <div class="hero">
-        <h1>FootLens</h1>
-        <p>
-        Football Injury Analytics Dashboard — data cleaning,
-        descriptive statistics, probability, correlation,
-        regression, performance comparison and conclusions.
-        </p>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-
 if filtered.empty:
-    st.warning(
-        "No records match the selected filters. "
-        "Adjust the filters in the sidebar."
-    )
+    st.warning("No records match the selected filters. Adjust the filters in the sidebar.")
     st.stop()
 
-# -----------------------------
-# KPI overview
-# -----------------------------
-c1, c2, c3, c4, c5 = st.columns(5)
-
-with c1:
-    metric_card(
-        "Injury records",
-        f"{len(filtered):,}",
-        "Filtered observations",
-    )
-
-with c2:
-    metric_card(
-        "Players",
-        f"{filtered['Player_Name'].nunique():,}",
-        "Unique players",
-    )
-
-with c3:
-    metric_card(
-        "Mean recovery",
-        f"{filtered['Recovery_Days'].mean():.1f} d",
-        "Average recovery duration",
-    )
-
-with c4:
-    metric_card(
-        "Mean performance Δ",
-        f"{filtered['Performance_Delta'].mean():+.2f}",
-        "Post − pre injury rating",
-    )
-
-with c5:
-    metric_card(
-        "Matches missed",
-        f"{filtered['Matches_Missed_Count'].mean():.2f}",
-        "Mean matches missed",
-    )
+# ============================================================
+# KPI row
+# ============================================================
+k1, k2, k3, k4, k5 = st.columns(5)
+with k1:
+    metric_card("Injury records", f"{len(filtered):,}", "Filtered observations")
+with k2:
+    metric_card("Players", f"{filtered['Player_Name'].nunique():,}", "Unique players")
+with k3:
+    metric_card("Mean recovery", fmt(safe_numeric(filtered["Recovery_Duration_Days"]).mean(), ".1f", " d"),
+                "Average recovery duration")
+with k4:
+    metric_card("Mean performance Δ", fmt(safe_numeric(filtered["Performance_Delta"]).mean(), ".2f", signed=True),
+                "Post − pre injury rating")
+with k5:
+    metric_card("Matches missed", fmt(safe_numeric(filtered["Matches_Missed_Count"]).mean(), ".2f"),
+                "Mean matches missed")
 
 st.markdown(
-    """
-    <div class="note">
-    Performance Δ = Post-Injury Performance − Pre-Injury Performance.
-    Positive values indicate improvement; negative values indicate decline.
-    </div>
-    """,
+    '<div class="note">Performance Δ = Post-Injury Performance − Pre-Injury Performance. '
+    'Positive values indicate improvement; negative values indicate decline.</div>',
     unsafe_allow_html=True,
 )
 
-# ============================================================
-# TABS
-# ============================================================
-tabs = st.tabs(
-    [
-        "Overview",
-        "Descriptive Statistics",
-        "Probability",
-        "Relationships",
-        "Regression",
-        "Performance",
-        "Data & Method",
-        "Conclusions",
-    ]
-)
+tabs = st.tabs(["Overview", "Descriptive Statistics", "Probability", "Relationships",
+                "Regression", "Performance", "Data & Method", "Conclusions"])
 
-# -----------------------------
+# ============================================================
 # 1. Overview
-# -----------------------------
+# ============================================================
 with tabs[0]:
-    st.markdown(
-        '<div class="section-title">Where do injuries occur most?</div>',
-        unsafe_allow_html=True,
-    )
+    st.markdown('<div class="section-title">Where and when do injuries occur?</div>', unsafe_allow_html=True)
+
+    st.markdown('<div class="rq-title">RQ1 · Which clubs have the highest number of recorded injury incidents?</div>',
+                unsafe_allow_html=True)
+    safe_plot(lambda: bar_counts(filtered, "Club_Name", "Top 15 clubs by recorded injuries", top=15), "rq1")
 
     col_a, col_b = st.columns(2)
-
     with col_a:
-        injury_counts = (
-            filtered["Injury_Family"]
-            .value_counts()
-            .rename_axis("Injury")
-            .reset_index(name="Count")
-        )
-
-        fig = px.bar(
-            injury_counts.sort_values("Count"),
-            x="Count",
-            y="Injury",
-            orientation="h",
-            title="Injury frequency",
-            template="plotly_dark",
-        )
-
-        fig.update_layout(
-            height=430,
-            margin=dict(l=10, r=10, t=55, b=10),
-        )
-
-        st.plotly_chart(fig, use_container_width=True)
-
+        st.markdown('<div class="rq-title">RQ2 · How does the number of recorded injuries change across seasons?</div>',
+                    unsafe_allow_html=True)
+        safe_plot(lambda: bar_counts(filtered, "Season", "Recorded injuries per season",
+                                     horizontal=False, sort_index=True), "rq2")
     with col_b:
-        position_counts = (
-            filtered["Position_Readable"]
-            .value_counts()
-            .head(10)
-            .rename_axis("Position")
-            .reset_index(name="Count")
-        )
+        st.markdown('<div class="rq-title">RQ4 · Which months show the highest frequency of recorded injuries?</div>',
+                    unsafe_allow_html=True)
 
-        fig = px.bar(
-            position_counts.sort_values("Count"),
-            x="Count",
-            y="Position",
-            orientation="h",
-            title="Most represented positions",
-            template="plotly_dark",
-        )
+        def month_fig():
+            months = filtered["Injury_Month"].dropna()
+            if months.empty:
+                return None
+            counts = months.astype(int).value_counts().reindex(range(1, 13), fill_value=0)
+            mdf = pd.DataFrame({"Month": [calendar.month_abbr[m] for m in counts.index], "Count": counts.to_numpy()})
+            fig = px.bar(mdf, x="Month", y="Count", title="Recorded injuries by month of injury")
+            fig.update_layout(xaxis_title="", yaxis_title="Injury records")
+            return style(fig)
 
-        fig.update_layout(
-            height=430,
-            margin=dict(l=10, r=10, t=55, b=10),
-        )
+        safe_plot(month_fig, "rq4")
 
-        st.plotly_chart(fig, use_container_width=True)
+    col_c, col_d = st.columns(2)
+    with col_c:
+        safe_plot(lambda: bar_counts(filtered, "Injury_Family", "Injury frequency by type"), "ov_injury")
+    with col_d:
+        safe_plot(lambda: bar_counts(filtered, "Position_Readable", "Most represented positions", top=10), "ov_pos")
 
-    st.markdown(
-        '<div class="section-title">Recovery distribution</div>',
-        unsafe_allow_html=True,
-    )
-
-    fig = px.histogram(
-        filtered,
-        x="Recovery_Days",
-        nbins=30,
-        marginal="box",
-        title="Distribution of recovery duration",
-        template="plotly_dark",
-    )
-
-    fig.update_layout(height=430)
-
-    st.plotly_chart(fig, use_container_width=True)
-
-# -----------------------------
+# ============================================================
 # 2. Descriptive statistics
-# -----------------------------
+# ============================================================
 with tabs[1]:
-    st.markdown(
-        '<div class="section-title">Descriptive statistics</div>',
-        unsafe_allow_html=True,
-    )
+    st.markdown('<div class="section-title">Descriptive statistics</div>', unsafe_allow_html=True)
+    st.write("Count, mean, standard deviation, minimum, quartiles and maximum for the main numerical variables "
+             "(valid values only).")
 
-    st.write(
-        "The table reports count, mean, standard deviation, minimum, "
-        "quartiles and maximum for the main numerical variables."
-    )
+    desc_cols = ["Age", "FIFA_Rating", "Recovery_Duration_Days", "Pre_Injury_Performance",
+                 "Post_Injury_Performance", "Performance_Delta", "Matches_Missed_Count",
+                 "Team_Points_During_Absence", "Team_Avg_Goal_Difference"]
+    nf = numeric_frame(filtered, desc_cols)
+    if nf.empty:
+        st.info(NO_DATA)
+    else:
+        desc = nf.describe().T
+        desc = desc.rename(columns={"count": "Count", "mean": "Mean", "std": "Std. Dev.", "min": "Minimum",
+                                    "25%": "Q1", "50%": "Median", "75%": "Q3", "max": "Maximum"})
+        desc.index = [label_of(c) for c in desc.index]
+        st.dataframe(desc.round(3))
 
-    desc_cols = [
-        "Age",
-        "FIFA_Rating",
-        "Recovery_Days",
-        "Pre_Injury_Performance",
-        "Post_Injury_Performance",
-        "Performance_Delta",
-        "Matches_Missed_Count",
-        "Team_Points_During_Absence",
-        "Team_Avg_Goal_Difference",
-    ]
+    st.markdown('<div class="rq-title">RQ3 · Which injury types are associated with the longest recovery periods?</div>',
+                unsafe_allow_html=True)
+    min_rec = st.slider("Minimum records per injury type", 1, 20, MIN_GROUP, key="min_rec_n")
+    rec_summary = group_summary(filtered, "Injury_Family", "Recovery_Duration_Days", min_rec)
 
-    desc = filtered[desc_cols].describe().T
+    def rec_fig():
+        if rec_summary.empty:
+            return None
+        fig = px.bar(rec_summary.sort_values("Mean"), x="Mean", y="Injury_Family", orientation="h",
+                     hover_data=["Records", "Median"], title="Mean recovery duration by injury type")
+        fig.update_layout(yaxis_title="", xaxis_title="Mean recovery (days)")
+        return style(fig, 480)
 
-    desc = desc.rename(
-        columns={
-            "count": "Count",
-            "mean": "Mean",
-            "std": "Std. Dev.",
-            "min": "Minimum",
-            "25%": "Q1",
-            "50%": "Median",
-            "75%": "Q3",
-            "max": "Maximum",
-        }
-    )
+    safe_plot(rec_fig, "rq3")
+    if not rec_summary.empty:
+        st.dataframe(rec_summary.sort_values("Mean", ascending=False).round(2))
 
-    st.dataframe(
-        desc.round(3),
-        use_container_width=True,
-    )
+    def box_fig():
+        d = pd.DataFrame({"Injury_Family": filtered["Injury_Family"],
+                          "Recovery": safe_numeric(filtered["Recovery_Duration_Days"])}).dropna()
+        d = d[~d["Injury_Family"].isin(UNKNOWN_LABELS)]
+        if d.empty:
+            return None
+        fig = px.box(d, x="Injury_Family", y="Recovery", points="outliers", title="Recovery duration by injury type")
+        fig.update_layout(xaxis_title="", yaxis_title="Recovery (days)")
+        return style(fig, 480)
 
-    st.markdown("#### Mean recovery by injury family")
+    safe_plot(box_fig, "desc_box")
 
-    summary = (
-        filtered.groupby("Injury_Family", as_index=False)
-        .agg(
-            Injuries=("Injury_Family", "size"),
-            Mean_Recovery_Days=("Recovery_Days", "mean"),
-            Median_Recovery_Days=("Recovery_Days", "median"),
-            Mean_Performance_Delta=("Performance_Delta", "mean"),
-        )
-        .sort_values(
-            "Mean_Recovery_Days",
-            ascending=False,
-        )
-    )
+    def hist_fig():
+        v = safe_numeric(filtered["Recovery_Duration_Days"]).dropna()
+        if v.empty:
+            return None
+        fig = px.histogram(v.to_frame("Recovery"), x="Recovery", nbins=30,
+                           marginal="box" if len(v) >= 2 else None, title="Distribution of recovery duration")
+        fig.update_layout(xaxis_title="Recovery (days)")
+        return style(fig)
 
-    st.dataframe(
-        summary.round(2),
-        use_container_width=True,
-    )
+    safe_plot(hist_fig, "desc_hist")
 
-    fig = px.box(
-        filtered,
-        x="Injury_Family",
-        y="Recovery_Days",
-        title="Recovery duration by injury family",
-        template="plotly_dark",
-        points="outliers",
-    )
-
-    fig.update_layout(
-        height=480,
-        xaxis_title="",
-        yaxis_title="Recovery days",
-    )
-
-    st.plotly_chart(fig, use_container_width=True)
-
-# -----------------------------
+# ============================================================
 # 3. Probability
-# -----------------------------
+# ============================================================
 with tabs[2]:
-    st.markdown(
-        '<div class="section-title">Probability analysis</div>',
-        unsafe_allow_html=True,
-    )
-
-    st.write(
-        "Empirical probability is estimated from observed frequencies:"
-    )
-
-    st.markdown(
-        '<div class="formula">P(event) = favourable observations ÷ total observations</div>',
-        unsafe_allow_html=True,
-    )
+    st.markdown('<div class="section-title">Probability analysis</div>', unsafe_allow_html=True)
+    st.write("Empirical probability is estimated from observed frequencies:")
+    st.markdown('<div class="formula">P(event) = favourable observations ÷ total observations</div>',
+                unsafe_allow_html=True)
 
     total_n = len(filtered)
-
-    top_injury = filtered["Injury_Family"].value_counts().index[0]
-    top_position = filtered["Position_Readable"].value_counts().index[0]
-
-    median_recovery = filtered["Recovery_Days"].dropna().median()
-
-    p_top_injury = (
-        filtered["Injury_Family"] == top_injury
-    ).mean()
-
-    p_top_position = (
-        filtered["Position_Readable"] == top_position
-    ).mean()
-
-    recovery_complete = filtered["Recovery_Days"].dropna()
-    p_long = (
-        (recovery_complete > median_recovery).mean()
-        if not recovery_complete.empty and pd.notna(median_recovery)
-        else np.nan
-    )
+    fam_counts = filtered["Injury_Family"].value_counts()
+    pos_counts = filtered["Position_Readable"].value_counts()
+    rec_all = safe_numeric(filtered["Recovery_Duration_Days"]).dropna()
+    median_rec = rec_all.median() if not rec_all.empty else np.nan
 
     p1, p2, p3 = st.columns(3)
-
     with p1:
-        metric_card(
-            f"P({top_injury})",
-            f"{p_top_injury:.1%}",
-            f"{int(p_top_injury * total_n)} / {total_n}",
-        )
-
+        if not fam_counts.empty:
+            metric_card(f"P({fam_counts.index[0]})", f"{fam_counts.iloc[0] / total_n:.1%}",
+                        f"{int(fam_counts.iloc[0])} / {total_n}")
     with p2:
-        metric_card(
-            f"P({top_position})",
-            f"{p_top_position:.1%}",
-            f"{int(p_top_position * total_n)} / {total_n}",
-        )
-
+        if not pos_counts.empty:
+            metric_card(f"P({pos_counts.index[0]})", f"{pos_counts.iloc[0] / total_n:.1%}",
+                        f"{int(pos_counts.iloc[0])} / {total_n}")
     with p3:
-        metric_card(
-            "P(recovery > median)",
-            f"{p_long:.1%}",
-            f"Median = {median_recovery:.0f} days",
-        )
+        if pd.notna(median_rec):
+            p_long = float((rec_all > median_rec).mean())
+            metric_card("P(recovery > median)", f"{p_long:.1%}", f"Median = {median_rec:.0f} days")
+        else:
+            metric_card("P(recovery > median)", "N/A", "Recovery duration unavailable")
 
-    st.markdown(
-        "#### Conditional probability: long recovery by injury family"
-    )
+    st.markdown("#### Conditional probability: long recovery by injury type")
+    if pd.notna(median_rec):
+        def prob_fig():
+            d = pd.DataFrame({"Injury_Family": filtered["Injury_Family"],
+                              "Recovery": safe_numeric(filtered["Recovery_Duration_Days"])}).dropna()
+            d = d[~d["Injury_Family"].isin(UNKNOWN_LABELS)]
+            if d.empty:
+                return None
+            d["Long"] = d["Recovery"] > median_rec
+            g = d.groupby("Injury_Family")["Long"].agg(["mean", "size"]).reset_index()
+            g = g[g["size"] >= MIN_GROUP].sort_values("mean", ascending=False)
+            if g.empty:
+                return None
+            g["Probability"] = g["mean"] * 100
+            fig = px.bar(g, x="Injury_Family", y="Probability", hover_data=["size"],
+                         text=g["Probability"].round(1).astype(str) + "%",
+                         title=f"P(recovery > {median_rec:.0f} days | injury type), types with ≥ {MIN_GROUP} records")
+            fig.update_layout(xaxis_title="", yaxis_title="Probability (%)")
+            return style(fig, 440)
 
-    if pd.notna(median_recovery):
-        family_prob = (
-            filtered.dropna(subset=["Recovery_Days"])
-            .assign(Long_Recovery=lambda d: d["Recovery_Days"] > median_recovery)
-            .groupby("Injury_Family")["Long_Recovery"]
-            .mean()
-            .sort_values(ascending=False)
-            .reset_index(name="Probability")
-        )
-        family_prob["Probability"] *= 100
-
-        if not family_prob.empty:
-            fig = px.bar(
-                family_prob,
-                x="Injury_Family",
-                y="Probability",
-                title="P(recovery > median | injury family)",
-                template="plotly_dark",
-                text=family_prob["Probability"].round(1).astype(str) + "%",
-            )
-            fig.update_layout(height=440, xaxis_title="", yaxis_title="Probability (%)")
-            st.plotly_chart(fig, use_container_width=True)
+        safe_plot(prob_fig, "prob_family")
     else:
-        st.info("Recovery duration is unavailable for conditional probability.")
+        st.info(NO_DATA)
 
-    st.markdown(
-        '<div class="formula">P(A | B) = P(A ∩ B) / P(B)</div>',
-        unsafe_allow_html=True,
-    )
+    st.markdown('<div class="formula">P(A | B) = P(A ∩ B) ÷ P(B)</div>', unsafe_allow_html=True)
 
-# -----------------------------
+    st.markdown("#### Conditional probability: performance decline given recovery length")
+    pdf = pd.DataFrame({"Recovery": safe_numeric(filtered["Recovery_Duration_Days"]),
+                        "Outcome": filtered["Performance_Outcome"]}).dropna()
+    if len(pdf) >= MIN_OBS and pd.notna(median_rec):
+        pdf["Group"] = np.where(pdf["Recovery"] > median_rec, "Long recovery (> median)", "Short recovery (≤ median)")
+        table = pdf.groupby("Group")["Outcome"].agg(
+            Records="size", Declined=lambda s: int((s == "Declined").sum())).reset_index()
+        table["P(Declined | group)"] = (table["Declined"] / table["Records"]).map(lambda v: f"{v:.1%}")
+        st.dataframe(table, hide_index=True)
+    else:
+        st.info(NO_DATA)
+
+# ============================================================
 # 4. Relationships
-# -----------------------------
+# ============================================================
 with tabs[3]:
-    st.markdown(
-        '<div class="section-title">Relationships between variables</div>',
-        unsafe_allow_html=True,
-    )
+    st.markdown('<div class="section-title">Relationships between variables</div>', unsafe_allow_html=True)
 
-    corr = make_corr_matrix(filtered)
+    corr_df = numeric_frame(filtered, NUMERIC_VARS)
+    keep = [c for c in corr_df.columns if corr_df[c].count() >= MIN_OBS and corr_df[c].nunique() >= 2]
 
-    if not corr.empty:
-        fig = px.imshow(
-            corr,
-            text_auto=".2f",
-            aspect="auto",
-            title="Pearson correlation matrix",
-            color_continuous_scale="RdBu_r",
-            zmin=-1,
-            zmax=1,
-        )
-        fig.update_layout(height=650)
-        st.plotly_chart(fig, use_container_width=True)
+    def corr_fig():
+        if len(keep) < 2:
+            return None
+        corr = corr_df[keep].corr(method="pearson")
+        if corr.isna().all().all():
+            return None
+        corr.index = [label_of(c) for c in corr.index]
+        corr.columns = [label_of(c) for c in corr.columns]
+        fig = px.imshow(corr, text_auto=".2f", aspect="auto", title="Pearson correlation matrix (numeric variables)",
+                        color_continuous_scale="RdBu_r", zmin=-1, zmax=1)
+        return style(fig, 650)
+
+    safe_plot(corr_fig, "corr_matrix", "Not enough numerical variation is available for a correlation matrix.")
+    st.markdown('<div class="formula">r = cov(X, Y) ÷ (σₓ σᵧ)</div>', unsafe_allow_html=True)
+    st.caption("Correlation measures linear association between numeric variables only; it does not show causation.")
+
+    st.markdown('<div class="rq-title">RQ5 · Is player age associated with recovery duration?</div>', unsafe_allow_html=True)
+    relationship_panel(filtered, "Age", "Recovery_Duration_Days", "rq5")
+
+    st.markdown('<div class="rq-title">RQ8 · Is the number of matches missed associated with team points earned during the '
+                "player's absence?</div>", unsafe_allow_html=True)
+    relationship_panel(filtered, "Matches_Missed_Count", "Team_Points_During_Absence", "rq8")
+
+    st.markdown('<div class="rq-title">RQ9 · Is team win percentage associated with average goal difference during '
+                "recorded absences?</div>", unsafe_allow_html=True)
+    relationship_panel(filtered, "Team_Win_Pct", "Team_Avg_Goal_Difference", "rq9")
+
+    st.markdown('<div class="rq-title">RQ10 · Is recovery duration associated with post-injury performance change?</div>',
+                unsafe_allow_html=True)
+    relationship_panel(filtered, "Recovery_Duration_Days", "Performance_Delta", "rq10")
+
+    st.markdown('<div class="section-title">Explore any two variables</div>', unsafe_allow_html=True)
+    options = available_numeric(filtered, NUMERIC_VARS)
+    if len(options) < 2:
+        st.info(NO_DATA)
     else:
-        st.info("Not enough numerical variation is available for a correlation matrix.")
+        ex1, ex2 = st.columns(2)
+        with ex1:
+            x_var = st.selectbox("X variable", options, format_func=label_of, key="explore_x")
+        with ex2:
+            y_var = st.selectbox("Y variable", options, index=min(1, len(options) - 1),
+                                 format_func=label_of, key="explore_y")
+        if x_var == y_var:
+            st.info("Choose two different variables.")
+        else:
+            relationship_panel(filtered, x_var, y_var, "explore")
 
-    st.markdown(
-        '<div class="formula">r = covariance(X,Y) ÷ (σₓ σᵧ)</div>',
-        unsafe_allow_html=True,
-    )
-
-    x_var = st.selectbox(
-        "Choose X variable",
-        [
-            "Age",
-            "FIFA_Rating",
-            "Recovery_Days",
-            "Matches_Missed_Count",
-            "Team_Points_During_Absence",
-            "Pre_Injury_Performance",
-        ],
-    )
-
-    y_var = st.selectbox(
-        "Choose Y variable",
-        [
-            "Performance_Delta",
-            "Recovery_Days",
-            "Post_Injury_Performance",
-            "Team_Avg_Goal_Difference",
-            "Team_Points_During_Absence",
-        ],
-        index=0,
-    )
-
-    result = simple_regression(
-        filtered[x_var],
-        filtered[y_var],
-    )
-
-    if result:
-        st.write(
-            f"**Pearson correlation r = {result['r']:.3f}** "
-            f"using **n = {result['n']}** complete observations."
-        )
-
-        plot_df = filtered[
-            [x_var, y_var, "Player_Name", "Club_Name", "Injury_Family"]
-        ].dropna()
-
-        fig = px.scatter(
-            plot_df,
-            x=x_var,
-            y=y_var,
-            title=f"{y_var} vs {x_var}",
-            template="plotly_dark",
-            hover_data=[
-                "Player_Name",
-                "Club_Name",
-                "Injury_Family",
-            ],
-        )
-
-        fig = add_regression_line(
-            fig,
-            plot_df[x_var],
-            result,
-        )
-
-        fig.update_layout(height=500)
-
-        st.plotly_chart(fig, use_container_width=True)
-
-    else:
-        st.warning(
-            "Not enough numerical variation to calculate the relationship."
-        )
-
-# -----------------------------
+# ============================================================
 # 5. Regression
-# -----------------------------
+# ============================================================
 with tabs[4]:
-    st.markdown(
-        '<div class="section-title">Least-squares linear regression</div>',
-        unsafe_allow_html=True,
-    )
-
-    st.write(
-        "The model estimates a straight-line relationship between two "
-        "numerical variables. It describes association, not causation."
-    )
-
-    rx = st.selectbox(
-        "Predictor X",
-        [
-            "Age",
-            "FIFA_Rating",
-            "Recovery_Days",
-            "Matches_Missed_Count",
-            "Team_Points_During_Absence",
-        ],
-        key="reg_x",
-    )
-
-    ry = st.selectbox(
-        "Response Y",
-        [
-            "Performance_Delta",
-            "Post_Injury_Performance",
-            "Recovery_Days",
-        ],
-        key="reg_y",
-    )
-
-    result = simple_regression(
-        filtered[rx],
-        filtered[ry],
-    )
-
-    if result:
-        slope = result["slope"]
-        intercept = result["intercept"]
-        r = result["r"]
-        r2 = result["r2"]
-
-        r1, r2c, r3, r4 = st.columns(4)
-
-        with r1:
-            metric_card(
-                "Slope",
-                f"{slope:.4f}",
-                "Change in Y per +1 X",
-            )
-
-        with r2c:
-            metric_card(
-                "Intercept",
-                f"{intercept:.3f}",
-                "Estimated Y at X = 0",
-            )
-
-        with r3:
-            metric_card(
-                "Correlation r",
-                f"{r:.3f}",
-                "Direction + strength",
-            )
-
-        with r4:
-            metric_card(
-                "R²",
-                f"{r2:.3f}",
-                "Variance explained",
-            )
-
-        st.markdown(
-            f'<div class="formula">ŷ = {slope:.4f}x + {intercept:.3f}</div>',
-            unsafe_allow_html=True,
-        )
-
-        model_df = filtered[
-            [rx, ry, "Player_Name", "Injury_Family"]
-        ].dropna().copy()
-
-        model_df["Predicted"] = (
-            slope * model_df[rx] + intercept
-        )
-
-        fig = px.scatter(
-            model_df,
-            x=rx,
-            y=ry,
-            title=f"Least-squares regression: {ry} on {rx}",
-            template="plotly_dark",
-            hover_data=[
-                "Player_Name",
-                "Injury_Family",
-            ],
-        )
-
-        fig = add_regression_line(
-            fig,
-            model_df[rx],
-            result,
-        )
-
-        fig.update_layout(height=500)
-
-        st.plotly_chart(fig, use_container_width=True)
-
-        st.markdown("#### Example model predictions")
-
-        st.dataframe(
-            model_df[
-                [
-                    rx,
-                    ry,
-                    "Predicted",
-                    "Player_Name",
-                    "Injury_Family",
-                ]
-            ]
-            .head(20)
-            .round(3),
-            use_container_width=True,
-        )
-
-        st.markdown(
-            """
-            <div class="note">
-            R² measures the proportion of variation in the response explained
-            by the linear model within this dataset. A low R² indicates that
-            the selected X variable does not explain much of the variation in Y
-            through a linear relationship.
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
+    st.markdown('<div class="section-title">Least-squares linear regression</div>', unsafe_allow_html=True)
+    st.write("The model estimates a straight-line relationship between two numerical variables. "
+             "It describes association, not causation.")
+    reg_options = available_numeric(filtered, NUMERIC_VARS)
+    if len(reg_options) < 2:
+        st.info(NO_DATA)
     else:
-        st.warning(
-            "Regression cannot be calculated for the selected variables."
-        )
+        g1, g2 = st.columns(2)
+        with g1:
+            rx = st.selectbox("Predictor X", reg_options, format_func=label_of, key="reg_x")
+        with g2:
+            default_y = reg_options.index("Performance_Delta") if "Performance_Delta" in reg_options else min(1, len(reg_options) - 1)
+            ry = st.selectbox("Response Y", reg_options, index=default_y, format_func=label_of, key="reg_y")
+        if rx == ry:
+            st.info("Choose two different variables.")
+        else:
+            reg_res = relationship_panel(filtered, rx, ry, "reg", detailed=True)
+            if reg_res is None:
+                st.warning("Regression cannot be calculated for the selected variables with the current filters.")
+            else:
+                st.markdown(
+                    '<div class="note">R² is the proportion of variation in Y explained by the linear model within this '
+                    'dataset. A low R² means X explains little of the variation in Y through a straight-line relationship.</div>',
+                    unsafe_allow_html=True,
+                )
 
-# -----------------------------
+# ============================================================
 # 6. Performance
-# -----------------------------
+# ============================================================
 with tabs[5]:
-    st.markdown(
-        '<div class="section-title">Before vs after injury performance</div>',
-        unsafe_allow_html=True,
-    )
+    st.markdown('<div class="section-title">Before vs after injury performance</div>', unsafe_allow_html=True)
+    st.markdown('<div class="rq-title">RQ6 · How does player performance change between the pre-injury and post-injury '
+                "periods?</div>", unsafe_allow_html=True)
 
-    valid_perf = filtered.dropna(
-        subset=[
-            "Pre_Injury_Performance",
-            "Post_Injury_Performance",
-        ]
-    ).copy()
+    perf = filtered.copy()
+    perf["Pre_Injury_Performance"] = safe_numeric(perf["Pre_Injury_Performance"])
+    perf["Post_Injury_Performance"] = safe_numeric(perf["Post_Injury_Performance"])
+    perf["Performance_Delta"] = safe_numeric(perf["Performance_Delta"])
+    perf = perf.dropna(subset=["Pre_Injury_Performance", "Post_Injury_Performance"])
 
-    if valid_perf.empty:
-        st.warning(
-            "No complete pre/post performance records are available "
-            "under these filters."
-        )
+    if perf.empty:
+        st.warning("No complete pre/post performance records are available under these filters.")
     else:
-        avg_pre = valid_perf["Pre_Injury_Performance"].mean()
-        avg_post = valid_perf["Post_Injury_Performance"].mean()
-        avg_change = valid_perf["Performance_Delta"].mean()
+        delta = perf["Performance_Delta"].dropna()
+        ci_low, ci_high = confidence_interval_mean(delta)
+        q1, q2, q3, q4 = st.columns(4)
+        with q1:
+            metric_card("Pre-injury mean", fmt(perf["Pre_Injury_Performance"].mean()), "Player rating")
+        with q2:
+            metric_card("Post-injury mean", fmt(perf["Post_Injury_Performance"].mean()), "Player rating")
+        with q3:
+            metric_card("Mean change", fmt(delta.mean(), ".2f", signed=True), "Post − pre")
+        with q4:
+            ci_text = "N/A" if pd.isna(ci_low) or pd.isna(ci_high) else f"[{ci_low:.2f}, {ci_high:.2f}]"
+            metric_card("95% CI for Δ", ci_text, "Approximate interval")
 
-        ci_low, ci_high = confidence_interval_mean(
-            valid_perf["Performance_Delta"]
-        )
+        def box_perf():
+            long = perf[["Pre_Injury_Performance", "Post_Injury_Performance"]].rename(
+                columns={"Pre_Injury_Performance": "Before injury", "Post_Injury_Performance": "After injury"}
+            ).melt(var_name="Stage", value_name="Performance").dropna()
+            if long.empty:
+                return None
+            fig = px.box(long, x="Stage", y="Performance", points=False, title="Performance rating distribution")
+            return style(fig, 420)
 
-        p1, p2, p3, p4 = st.columns(4)
+        def paired_fig():
+            d = perf[["Pre_Injury_Performance", "Post_Injury_Performance", "Player_Name", "Injury_Family"]].dropna()
+            if d.empty:
+                return None
+            fig = px.scatter(d, x="Pre_Injury_Performance", y="Post_Injury_Performance",
+                             hover_data=["Player_Name", "Injury_Family"], opacity=0.7,
+                             labels={"Pre_Injury_Performance": "Pre-injury performance",
+                                     "Post_Injury_Performance": "Post-injury performance"},
+                             title="Post vs pre performance (points above the line improved)")
+            lo = float(min(d["Pre_Injury_Performance"].min(), d["Post_Injury_Performance"].min()))
+            hi = float(max(d["Pre_Injury_Performance"].max(), d["Post_Injury_Performance"].max()))
+            fig.add_trace(go.Scatter(x=[lo, hi], y=[lo, hi], mode="lines", name="No change (y = x)",
+                                     line=dict(dash="dash", width=2)))
+            return style(fig, 420)
 
-        with p1:
-            metric_card(
-                "Pre-injury mean",
-                f"{avg_pre:.2f}",
-                "Player rating",
-            )
+        pc1, pc2 = st.columns(2)
+        with pc1:
+            safe_plot(box_perf, "perf_box")
+        with pc2:
+            safe_plot(paired_fig, "perf_paired")
 
-        with p2:
-            metric_card(
-                "Post-injury mean",
-                f"{avg_post:.2f}",
-                "Player rating",
-            )
+        def pie_fig():
+            oc = perf["Performance_Outcome"].dropna().value_counts().rename_axis("Outcome").reset_index(name="Count")
+            if oc.empty:
+                return None
+            fig = px.pie(oc, names="Outcome", values="Count", hole=0.55, title="Post-injury performance outcome")
+            return style(fig, 420)
 
-        with p3:
-            metric_card(
-                "Mean change",
-                f"{avg_change:+.2f}",
-                "Post − pre",
-            )
+        safe_plot(pie_fig, "perf_pie")
 
-        with p4:
-            metric_card(
-                "95% CI for Δ",
-                f"[{ci_low:.2f}, {ci_high:.2f}]",
-                "Approximate interval",
-            )
+    st.markdown('<div class="rq-title">RQ7 · Which injury types are associated with the greatest post-injury performance '
+                "decline?</div>", unsafe_allow_html=True)
+    min_perf = st.slider("Minimum records per injury type", 1, 20, MIN_GROUP, key="min_perf_n")
+    inj_perf = group_summary(filtered, "Injury_Family", "Performance_Delta", min_perf)
 
-        # Before/after distribution.
-        perf_long = valid_perf[
-            [
-                "Player_Name",
-                "Pre_Injury_Performance",
-                "Post_Injury_Performance",
-            ]
-        ].melt(
-            id_vars="Player_Name",
-            var_name="Stage",
-            value_name="Performance",
-        )
+    def inj_perf_fig():
+        if inj_perf.empty:
+            return None
+        fig = px.bar(inj_perf.sort_values("Mean"), x="Mean", y="Injury_Family", orientation="h",
+                     hover_data=["Records", "Median"], title="Mean performance change by injury type")
+        fig.add_vline(x=0, line_dash="dash")
+        fig.update_layout(yaxis_title="", xaxis_title="Mean performance Δ (negative = decline)")
+        return style(fig, 480)
 
-        perf_long["Stage"] = perf_long["Stage"].map(
-            {
-                "Pre_Injury_Performance": "Before injury",
-                "Post_Injury_Performance": "After injury",
-            }
-        )
+    safe_plot(inj_perf_fig, "rq7")
+    if not inj_perf.empty:
+        st.dataframe(inj_perf.sort_values("Mean").round(3), hide_index=True)
 
-        fig = px.box(
-            perf_long,
-            x="Stage",
-            y="Performance",
-            points=False,
-            title="Performance rating distribution",
-            template="plotly_dark",
-        )
+    st.markdown("#### Performance change by position")
+    pos_perf = group_summary(filtered, "Position_Readable", "Performance_Delta", 1)
 
-        fig.update_layout(height=420)
+    def pos_perf_fig():
+        if pos_perf.empty:
+            return None
+        fig = px.bar(pos_perf.sort_values("Mean"), x="Mean", y="Position_Readable", orientation="h",
+                     hover_data=["Records", "Median"], title="Mean performance change by position")
+        fig.add_vline(x=0, line_dash="dash")
+        fig.update_layout(yaxis_title="", xaxis_title="Mean performance Δ")
+        return style(fig, 480)
 
-        st.plotly_chart(fig, use_container_width=True)
+    safe_plot(pos_perf_fig, "perf_pos")
 
-        outcome_counts = (
-            valid_perf["Performance_Outcome"]
-            .value_counts()
-            .rename_axis("Outcome")
-            .reset_index(name="Count")
-        )
-
-        fig = px.pie(
-            outcome_counts,
-            names="Outcome",
-            values="Count",
-            hole=0.55,
-            title="Post-injury performance outcome",
-            template="plotly_dark",
-        )
-
-        fig.update_layout(height=420)
-
-        st.plotly_chart(fig, use_container_width=True)
-
-        st.markdown("#### Performance change by position")
-
-        by_position = (
-            valid_perf.groupby(
-                "Position_Readable",
-                as_index=False,
-            )
-            .agg(
-                Records=("Performance_Delta", "size"),
-                Mean_Delta=("Performance_Delta", "mean"),
-                Median_Delta=("Performance_Delta", "median"),
-            )
-            .sort_values("Mean_Delta")
-        )
-
-        fig = px.bar(
-            by_position,
-            x="Mean_Delta",
-            y="Position_Readable",
-            orientation="h",
-            title="Mean performance change by position",
-            template="plotly_dark",
-        )
-
-        fig.add_vline(
-            x=0,
-            line_dash="dash",
-        )
-
-        fig.update_layout(
-            height=560,
-            yaxis_title="",
-            xaxis_title="Mean performance Δ",
-        )
-
-        st.plotly_chart(fig, use_container_width=True)
-
-# -----------------------------
+# ============================================================
 # 7. Data & Method
-# -----------------------------
+# ============================================================
 with tabs[6]:
-    st.markdown(
-        '<div class="section-title">Dataset and methodology</div>',
-        unsafe_allow_html=True,
-    )
-
+    st.markdown('<div class="section-title">Dataset and methodology</div>', unsafe_allow_html=True)
+    season_list = ", ".join(sorted(s for s in data["Season"].dropna().astype(str).unique() if s != "Unknown")) or "not recorded"
     st.write(
-        f"The supplied cleaned dataset contains **{len(data):,} injury records**, "
+        f"The dataset contains **{len(data):,} injury records**, "
         f"**{data['Player_Name'].nunique():,} unique players**, "
-        f"**{data['Club_Name'].nunique():,} clubs**, and seasons "
-        f"**{', '.join(map(str, sorted(data['Season'].dropna().unique())))}**."
+        f"**{data['Club_Name'].nunique():,} clubs**, and seasons **{season_list}**."
     )
 
     st.markdown("#### Variables used")
-
-    variable_table = pd.DataFrame(
-        {
-            "Variable": [
-                "Recovery_Days",
-                "Pre_Injury_Performance",
-                "Post_Injury_Performance",
-                "Performance_Delta",
-                "Matches_Missed_Count",
-                "Team_Points_During_Absence",
-                "FIFA_Rating",
-                "Age",
-            ],
-            "Meaning": [
-                "Numeric recovery duration extracted from the cleaned duration field.",
-                "Average player rating across the three matches before injury.",
-                "Average player rating across available matches after injury.",
-                "Post-injury performance minus pre-injury performance.",
-                "Number of matches missed during the injury absence.",
-                "Team points collected during the player's absence.",
-                "Player FIFA rating in the dataset.",
-                "Player age in the record.",
-            ],
-        }
-    )
-
-    st.dataframe(
-        variable_table,
-        hide_index=True,
-        use_container_width=True,
-    )
+    variable_rows = [
+        ("Recovery_Duration_Days", "Days between injury and return (recorded duration, or return date − injury date)."),
+        ("Pre_Injury_Performance", "Player rating before injury (mean of valid pre-injury ratings)."),
+        ("Post_Injury_Performance", "Player rating after injury (mean of valid post-injury ratings)."),
+        ("Performance_Delta", "Post-injury performance − pre-injury performance."),
+        ("Matches_Missed_Count", "Number of team matches recorded during the injury absence."),
+        ("Team_Wins_During_Absence", "Team wins in those matches."),
+        ("Team_Points_During_Absence", "Team points in those matches (win = 3, draw = 1, loss = 0)."),
+        ("Team_Win_Pct", "Team wins ÷ matches missed × 100."),
+        ("Team_Avg_Goal_Difference", "Mean goal difference across the recorded matches."),
+        ("FIFA_Rating", "Player FIFA rating."),
+        ("Age", "Player age in the record."),
+    ]
+    availability = []
+    for col, meaning in variable_rows:
+        valid_n = int(safe_numeric(filtered[col]).notna().sum()) if col in filtered.columns else 0
+        availability.append({"Variable": label_of(col), "Meaning": meaning, "Valid records": valid_n,
+                             "Valid %": round(valid_n / len(filtered) * 100, 1)})
+    st.dataframe(pd.DataFrame(availability), hide_index=True)
+    st.caption("Values that are not recorded in the source data remain missing and are excluded from calculations, "
+               "never replaced by zero.")
 
     st.markdown("#### Mathematical methods")
+    methods = pd.DataFrame({
+        "Method": ["Mean / median / standard deviation", "Quartiles and IQR", "Empirical probability",
+                   "Conditional probability", "Pearson correlation", "Least-squares linear regression",
+                   "Coefficient of determination (R²)", "Approximate 95% confidence interval"],
+        "Purpose": ["Describe centre and spread.", "Describe the middle 50% and potential outliers.",
+                    "Estimate likelihood from observed frequencies.", "Compare likelihood within a subgroup.",
+                    "Measure direction and strength of linear association (valid pairs only, n ≥ 3, non-zero variance).",
+                    "Model a linear relationship y = mx + c between numerical variables.",
+                    "Measure variance explained by the linear model.",
+                    "Estimate a plausible interval for the mean change (mean ± 1.96 × SE)."],
+    })
+    st.dataframe(methods, hide_index=True)
 
-    method_table = pd.DataFrame(
-        {
-            "Method": [
-                "Mean / median / standard deviation",
-                "Quartiles and IQR",
-                "Empirical probability",
-                "Conditional probability",
-                "Pearson correlation",
-                "Least-squares linear regression",
-                "Coefficient of determination (R²)",
-                "Approximate 95% confidence interval",
-            ],
-            "Purpose": [
-                "Describe centre and spread.",
-                "Describe the middle 50% and potential outliers.",
-                "Estimate likelihood from observed frequencies.",
-                "Compare likelihood within a subgroup.",
-                "Measure direction and strength of linear association.",
-                "Model a linear relationship between numerical variables.",
-                "Measure variance explained by the linear model.",
-                "Estimate a plausible interval for the mean change.",
-            ],
-        }
-    )
-
-    st.dataframe(
-        method_table,
-        hide_index=True,
-        use_container_width=True,
-    )
-
-    st.markdown("#### Missing-data profile")
-
-    missing_profile = (
-        filtered.isna()
-        .sum()
-        .sort_values(ascending=False)
-        .reset_index()
-    )
-
-    missing_profile.columns = [
-        "Column",
-        "Missing",
-    ]
-
-    missing_profile["Missing %"] = (
-        missing_profile["Missing"] /
-        len(filtered) * 100
-    )
-
-    st.dataframe(
-        missing_profile[
-            missing_profile["Missing"] > 0
-        ].round(2),
-        use_container_width=True,
-        height=320,
-    )
+    st.markdown("#### Missing-data profile (filtered data)")
+    missing = filtered.isna().sum().sort_values(ascending=False).reset_index()
+    missing.columns = ["Column", "Missing"]
+    missing["Missing %"] = missing["Missing"] / len(filtered) * 100
+    missing = missing[missing["Missing"] > 0].round(2)
+    if missing.empty:
+        st.write("No missing values in the filtered data.")
+    else:
+        st.dataframe(missing, hide_index=True, height=320)
 
     st.markdown("#### Filtered data preview")
+    st.dataframe(filtered.head(100), height=350)
+    st.download_button("Download filtered dataset", data=filtered.to_csv(index=False).encode("utf-8"),
+                       file_name="footlens_filtered_data.csv", mime="text/csv")
 
-    st.dataframe(
-        filtered.head(100),
-        use_container_width=True,
-        height=350,
-    )
-
-    download = filtered.to_csv(
-        index=False
-    ).encode("utf-8")
-
-    st.download_button(
-        "Download filtered dataset",
-        data=download,
-        file_name="footlens_filtered_data.csv",
-        mime="text/csv",
-    )
-
-# -----------------------------
+# ============================================================
 # 8. Conclusions
-# -----------------------------
+# ============================================================
 with tabs[7]:
-    st.markdown(
-        '<div class="section-title">Evidence-based conclusions</div>',
-        unsafe_allow_html=True,
-    )
+    st.markdown('<div class="section-title">Evidence-based conclusions (research questions)</div>',
+                unsafe_allow_html=True)
+    st.caption("All statements below are recalculated from the currently filtered data.")
 
-    top_injury = (
-        filtered["Injury_Family"]
-        .value_counts()
-        .idxmax()
-    )
 
-    top_injury_n = int(
-        filtered["Injury_Family"]
-        .value_counts()
-        .max()
-    )
+    def top_category(df, col):
+        if col not in df.columns:
+            return None
+        c = df[col].dropna().astype(str)
+        c = c[~c.isin(UNKNOWN_LABELS)].value_counts()
+        return (c.index[0], int(c.iloc[0])) if len(c) else None
 
-    mean_recovery = filtered["Recovery_Days"].mean()
-    median_recovery = filtered["Recovery_Days"].median()
-    delta_mean = filtered["Performance_Delta"].mean()
 
-    recovery_reg = simple_regression(
-        filtered["Recovery_Days"],
-        filtered["Performance_Delta"],
-    )
+    def relation_line(tag, x, y):
+        d = valid_pairs(filtered, x, y)
+        res = safe_regression(d[x], d[y]) if not d.empty else None
+        if res is None:
+            return f"**{tag}:** not enough valid paired data to calculate a correlation."
+        direction = "positive" if res["r"] > 0 else "negative"
+        word = strength_word(res["r"])
+        if word == "negligible":
+            return (f"**{tag}:** r = {res['r']:.3f} (n = {res['n']}) — a negligible linear association "
+                    f"between {label_of(x).lower()} and {label_of(y).lower()}; R² = {res['r2']:.3f}.")
+        return (f"**{tag}:** r = {res['r']:.3f} (n = {res['n']}) — a {word} {direction} linear association "
+                f"between {label_of(x).lower()} and {label_of(y).lower()}; R² = {res['r2']:.3f}.")
 
-    st.markdown(
-        f"""
-        **1. Most frequent injury:** {top_injury} is the most common injury
-        family in the selected dataset, with **{top_injury_n} records**.
 
-        **2. Recovery:** The mean recovery duration is **{mean_recovery:.1f} days**,
-        while the median is **{median_recovery:.1f} days**.
+    lines = []
+    club = top_category(filtered, "Club_Name")
+    lines.append(f"**RQ1 – Clubs:** {club[0]} has the most recorded injuries ({club[1]} records)."
+                 if club else "**RQ1 – Clubs:** club information is not available.")
 
-        **3. Performance:** The mean performance change is
-        **{delta_mean:+.2f} rating points**. Positive values represent
-        improvement and negative values represent decline.
-        """
-    )
-
-    if recovery_reg:
-        st.write(
-            f"**4. Recovery/performance relationship:** Pearson's "
-            f"**r = {recovery_reg['r']:.3f}** and **R² = {recovery_reg['r2']:.3f}** "
-            f"using **n = {recovery_reg['n']}** complete records."
-        )
+    season_counts = filtered["Season"].astype(str)
+    season_counts = season_counts[season_counts != "Unknown"].value_counts().sort_index()
+    if len(season_counts):
+        parts = ", ".join(f"{k}: {v}" for k, v in season_counts.items())
+        lines.append(f"**RQ2 – Seasons:** recorded injuries per season — {parts}.")
     else:
-        st.write(
-            "There are not enough complete records to calculate the "
-            "recovery/performance regression."
-        )
+        lines.append("**RQ2 – Seasons:** season information is not available.")
 
-    st.markdown(
-        """
-        **5. Limitation:** These results describe associations in the supplied
-        dataset. They should not be interpreted as proof that an injury type,
-        age, rating or recovery duration directly causes a particular
-        performance outcome.
+    rec_sum = group_summary(filtered, "Injury_Family", "Recovery_Duration_Days", MIN_GROUP)
+    if not rec_sum.empty:
+        row = rec_sum.sort_values("Mean", ascending=False).iloc[0]
+        lines.append(f"**RQ3 – Recovery by injury:** among types with at least {MIN_GROUP} records, "
+                     f"{row['Injury_Family']} has the longest mean recovery ({row['Mean']:.1f} days, "
+                     f"n = {int(row['Records'])}).")
+    else:
+        lines.append("**RQ3 – Recovery by injury:** not enough valid data.")
 
-        **6. Practical interpretation:** The dashboard can be used to identify
-        patterns worth investigating further by coaches, analysts or
-        sports-performance teams while keeping conclusions tied to the
-        observed data.
-        """
-    )
+    months = filtered["Injury_Month"].dropna()
+    if not months.empty:
+        mc = months.astype(int).value_counts()
+        lines.append(f"**RQ4 – Months:** {calendar.month_name[int(mc.index[0])]} has the most recorded injuries "
+                     f"({int(mc.iloc[0])} records).")
+    else:
+        lines.append("**RQ4 – Months:** injury dates are not available.")
+
+    lines.append(relation_line("RQ5 – Age and recovery", "Age", "Recovery_Duration_Days"))
+
+    pre_post = filtered.dropna(subset=["Performance_Delta"])
+    if not pre_post.empty:
+        d_vals = safe_numeric(pre_post["Performance_Delta"]).dropna()
+        lo, hi = confidence_interval_mean(d_vals)
+        ci_txt = "" if pd.isna(lo) else f" (approximate 95% CI [{lo:.2f}, {hi:.2f}])"
+        lines.append(f"**RQ6 – Performance change:** the mean post − pre change is {d_vals.mean():+.2f} rating "
+                     f"points{ci_txt}, n = {len(d_vals)}.")
+    else:
+        lines.append("**RQ6 – Performance change:** not enough valid pre/post data.")
+
+    inj_delta = group_summary(filtered, "Injury_Family", "Performance_Delta", MIN_GROUP)
+    if not inj_delta.empty:
+        row = inj_delta.sort_values("Mean").iloc[0]
+        lines.append(f"**RQ7 – Performance decline by injury:** among types with at least {MIN_GROUP} records, "
+                     f"{row['Injury_Family']} has the lowest mean performance change ({row['Mean']:+.2f}, "
+                     f"n = {int(row['Records'])}).")
+    else:
+        lines.append("**RQ7 – Performance decline by injury:** not enough valid data.")
+
+    lines.append(relation_line("RQ8 – Matches missed and team points", "Matches_Missed_Count", "Team_Points_During_Absence"))
+    lines.append(relation_line("RQ9 – Win percentage and goal difference", "Team_Win_Pct", "Team_Avg_Goal_Difference"))
+    lines.append(relation_line("RQ10 – Recovery and performance change", "Recovery_Duration_Days", "Performance_Delta"))
+
+    for line in lines:
+        st.markdown(line)
 
     st.markdown(
         """
         <div class="note">
-        For your assessment write-up, use the numerical result as evidence:
-        state the value, explain what it means in the football context,
-        and then discuss a limitation or possible explanation.
-        Avoid claiming causation from correlation.
+        <b>Limitations:</b> these results describe associations in the supplied dataset and do not prove that an injury
+        type, age, rating or recovery duration causes a particular outcome. Small groups, missing records and outliers can
+        strongly influence r and R². Check the sample size n before interpreting any result.
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        """
+        <div class="note">
+        For the written report: quote the numerical value, explain what it means in a football context, then discuss
+        a limitation or alternative explanation, without claiming causation from correlation.
         </div>
         """,
         unsafe_allow_html=True,
     )
 
 st.markdown("---")
-st.caption(
-    "FootLens • Supplied cleaned injury dataset • Mathematics for AI-II"
-)
+st.caption("FootLens • Football Injury Intelligence & Analytics • Mathematics for AI-II")
+```
