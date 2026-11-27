@@ -1,24 +1,3 @@
-I audited the whole file and rewrote it as one complete `app.py`.
-
-**What caused the crash:** `simple_regression` converted `x` and `y` to numeric and then passed the resulting NumPy arrays into `pearson_corr`. `pearson_corr` assumed they were still pandas objects, so it failed. That is also why the earlier `.notna()` error appeared.
-
-**What changed:**
-- Every numeric conversion now goes through one function, `safe_numeric()`. It accepts Series, arrays, lists, strings, `None`, NaN, infinity, `"N/A"` and percentages.
-- Correlation and regression are rebuilt on top of it as `safe_correlation()` and `safe_regression()`. They align the pairs, drop NaN and infinite values, and return `None` if there are fewer than 3 valid pairs or either variable has zero variance. I used 3 rather than 2 because r from two points is always ±1 and meaningless.
-- The regression is computed directly from the least-squares formulas, so it can't raise `polyfit` errors.
-- The correlation matrix only uses columns that were converted to numeric and have enough variation.
-- Every chart goes through `safe_plot()`, which shows "Not enough valid data for this analysis." instead of raising an exception.
-- CSV loading now reads from the upload or the repo file and tries several encodings and separators, with `from io import BytesIO` imported.
-- Column detection uses one alias table that ignores case, spaces and underscores.
-- Preprocessing happens silently inside `app.py`. Nothing is zero-filled or invented, and anything that can't be calculated stays NaN. The one exception is Season: if the CSV has no season column, it is derived from the injury date using a July start.
-- RQ1–RQ10 are each tied to a matching chart or relationship panel, with the question labelled above it.
-- `use_container_width` is removed, because newer Streamlit versions deprecate it.
-
-Matches missed, team wins and team points are derived from the "missed match" result columns, so a row with no recorded match results stays missing rather than becoming 0.
-
-I couldn't run this against your CSV here, so I haven't confirmed that your column names are detected. If an RQ chart shows "Not enough valid data", send me the CSV header row and I'll adjust the alias table.
-
-```python
 """
 FootLens — Football Injury Intelligence & Analytics
 IBCP Mathematics for AI-II project dashboard (Streamlit).
@@ -1354,4 +1333,3 @@ with tabs[7]:
 
 st.markdown("---")
 st.caption("FootLens • Football Injury Intelligence & Analytics • Mathematics for AI-II")
-```
