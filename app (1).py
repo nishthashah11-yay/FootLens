@@ -1,5 +1,5 @@
 
-import io
+from io import BytesIO
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -269,13 +269,13 @@ def derive_goal_difference(df, gd_cols):
 
 
 @st.cache_data(show_spinner=False)
-def load_data(file_bytes=None):
+def load_csv_data_v3(file_bytes=None):
     if file_bytes is not None:
         try:
-            data = pd.read_csv(io.BytesIO(file_bytes))
+            data = pd.read_csv(BytesIO(file_bytes))
         except Exception:
             try:
-                data = pd.read_csv(io.BytesIO(file_bytes), encoding="latin-1")
+                data = pd.read_csv(BytesIO(file_bytes), encoding="latin-1")
             except Exception as exc:
                 return None, f"Could not read the CSV: {exc}"
     elif DEFAULT_FILE.exists():
@@ -514,7 +514,7 @@ uploaded = st.sidebar.file_uploader(
     ),
 )
 
-data, load_error = load_data(uploaded.getvalue() if uploaded is not None else None)
+data, load_error = load_csv_data_v3(uploaded.getvalue() if uploaded is not None else None)
 
 if load_error:
     st.error(load_error)
