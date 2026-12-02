@@ -31,25 +31,341 @@ st.markdown(
     """
     <style>
     @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap');
-    html, body, [class*="css"] { font-family: "DM Sans", sans-serif; }
-    .stApp { background: #07181a; color: #f3fbf9; }
-    [data-testid="stSidebar"] { background: #0a2224; border-right: 1px solid #17383a; }
-    .hero { padding: 1.4rem 1.6rem; border: 1px solid #1d4546; border-radius: 18px;
-            background: linear-gradient(135deg, #0c292b 0%, #0a1e20 60%, #102f2c 100%); margin-bottom: 1rem; }
-    .hero h1 { font-family: "Space Grotesk", sans-serif; margin: 0; font-size: 2.3rem; }
-    .hero p { color: #b9d2cf; margin: .45rem 0 0 0; }
-    .metric-card { background: #0b2426; border: 1px solid #1a4142; border-radius: 14px; padding: 1rem; min-height: 108px; }
-    .metric-label { color: #8fb0ad; font-size: .82rem; text-transform: uppercase; letter-spacing: .06em; }
-    .metric-value { color: #f4fffc; font-family: "Space Grotesk", sans-serif; font-size: 1.6rem; font-weight: 700; margin-top: .3rem; }
-    .metric-help { color: #8fb0ad; font-size: .75rem; margin-top: .2rem; }
-    .section-title { font-family: "Space Grotesk", sans-serif; font-size: 1.35rem; font-weight: 700; margin: 1.2rem 0 .4rem; }
-    .rq-title { font-family: "Space Grotesk", sans-serif; font-size: 1.05rem; font-weight: 600; color: #65d6b7; margin: 1.2rem 0 .3rem; }
-    .note { background: #0a2022; border-left: 4px solid #65d6b7; border-radius: 8px; padding: .75rem 1rem; color: #c7dcda; font-size: .9rem; margin: .5rem 0; }
-    .formula { background: #061416; border: 1px solid #173638; border-radius: 10px; padding: .8rem 1rem;
-               font-family: "Space Grotesk", monospace; color: #dff8f1; margin: .5rem 0; }
-    div[data-testid="stMetric"] { background: #0b2426; border: 1px solid #1a4142; padding: .8rem; border-radius: 14px; }
-    .stTabs [data-baseweb="tab-list"] { gap: 6px; }
-    .stTabs [data-baseweb="tab"] { background: #0b2426; border-radius: 9px 9px 0 0; }
+
+    :root {
+        --pitch: #06150f;
+        --pitch-2: #0a2118;
+        --panel: rgba(10, 31, 23, 0.90);
+        --panel-2: rgba(13, 42, 30, 0.92);
+        --line: rgba(90, 255, 168, 0.22);
+        --green: #39ff88;
+        --lime: #b7ff3c;
+        --cyan: #38e8ff;
+        --orange: #ff9f43;
+        --pink: #ff4fd8;
+        --text: #f4fff8;
+        --muted: #a9c7b8;
+    }
+
+    html, body, [class*="css"] {
+        font-family: "DM Sans", sans-serif;
+    }
+
+    .stApp {
+        background:
+            radial-gradient(circle at 8% 8%, rgba(57,255,136,.10), transparent 24%),
+            radial-gradient(circle at 92% 14%, rgba(56,232,255,.08), transparent 22%),
+            radial-gradient(circle at 50% 100%, rgba(183,255,60,.07), transparent 28%),
+            linear-gradient(145deg, #03100b 0%, #061a12 48%, #03110c 100%);
+        color: var(--text);
+    }
+
+    /* Subtle football-pitch markings across the entire page */
+    .stApp::before {
+        content: "";
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        z-index: 0;
+        opacity: .15;
+        background-image:
+            linear-gradient(90deg, transparent 49.7%, rgba(255,255,255,.18) 49.8%, rgba(255,255,255,.18) 50.2%, transparent 50.3%),
+            linear-gradient(0deg, transparent 49.7%, rgba(255,255,255,.10) 49.8%, rgba(255,255,255,.10) 50.2%, transparent 50.3%),
+            radial-gradient(circle at 50% 50%, transparent 0 9%, rgba(255,255,255,.13) 9.2% 9.4%, transparent 9.6%),
+            linear-gradient(90deg, transparent 10%, rgba(57,255,136,.08) 10.2% 10.4%, transparent 10.6% 89.4%, rgba(57,255,136,.08) 89.6% 89.8%, transparent 90%);
+    }
+
+    .stApp > * {
+        position: relative;
+        z-index: 1;
+    }
+
+    [data-testid="stHeader"] {
+        background: rgba(0,0,0,0);
+    }
+
+    [data-testid="stSidebar"] {
+        background:
+            radial-gradient(circle at 20% 10%, rgba(57,255,136,.13), transparent 30%),
+            linear-gradient(180deg, #061a11 0%, #04130d 100%);
+        border-right: 1px solid rgba(57,255,136,.20);
+        box-shadow: 8px 0 35px rgba(0,0,0,.30);
+    }
+
+    [data-testid="stSidebar"] > div:first-child {
+        padding-top: 1.2rem;
+    }
+
+    /* Main hero */
+    .hero {
+        position: relative;
+        overflow: hidden;
+        padding: 2rem 2.1rem;
+        border: 1px solid rgba(57,255,136,.34);
+        border-radius: 26px;
+        background:
+            radial-gradient(circle at 88% 20%, rgba(56,232,255,.13), transparent 24%),
+            radial-gradient(circle at 12% 90%, rgba(183,255,60,.10), transparent 30%),
+            linear-gradient(135deg, rgba(8,42,27,.97), rgba(4,22,15,.97));
+        margin-bottom: 1.15rem;
+        box-shadow:
+            0 0 0 1px rgba(57,255,136,.04),
+            0 0 35px rgba(57,255,136,.10),
+            inset 0 1px 0 rgba(255,255,255,.06);
+    }
+
+    .hero::after {
+        content: "⚽";
+        position: absolute;
+        right: 2.5rem;
+        top: 50%;
+        transform: translateY(-50%);
+        font-size: 5.2rem;
+        opacity: .12;
+        filter: drop-shadow(0 0 16px var(--green));
+    }
+
+    .hero h1 {
+        font-family: "Space Grotesk", sans-serif;
+        margin: 0;
+        font-size: 2.65rem;
+        letter-spacing: -.04em;
+        background: linear-gradient(90deg, #ffffff, var(--green), var(--cyan));
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+    }
+
+    .hero p {
+        color: #b9d9c8;
+        margin: .55rem 0 0 0;
+        max-width: 850px;
+        line-height: 1.55;
+    }
+
+    /* Glowing metric cards */
+    .metric-card {
+        position: relative;
+        overflow: hidden;
+        background:
+            linear-gradient(145deg, rgba(15,50,34,.95), rgba(6,25,17,.95));
+        border: 1px solid rgba(57,255,136,.22);
+        border-radius: 18px;
+        padding: 1rem 1.05rem;
+        min-height: 112px;
+        box-shadow:
+            0 0 22px rgba(57,255,136,.07),
+            inset 0 1px 0 rgba(255,255,255,.05);
+        transition: transform .2s ease, box-shadow .2s ease, border-color .2s ease;
+    }
+
+    .metric-card:hover {
+        transform: translateY(-3px);
+        border-color: rgba(57,255,136,.55);
+        box-shadow:
+            0 0 28px rgba(57,255,136,.18),
+            0 12px 30px rgba(0,0,0,.25);
+    }
+
+    .metric-card::before {
+        content: "";
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: 4px;
+        height: 100%;
+        background: linear-gradient(180deg, var(--green), var(--cyan));
+        box-shadow: 0 0 12px rgba(57,255,136,.75);
+    }
+
+    .metric-label {
+        color: #91b8a3;
+        font-size: .78rem;
+        text-transform: uppercase;
+        letter-spacing: .09em;
+        font-weight: 700;
+    }
+
+    .metric-value {
+        color: #f4fff8;
+        font-family: "Space Grotesk", sans-serif;
+        font-size: 1.65rem;
+        font-weight: 700;
+        margin-top: .32rem;
+        text-shadow: 0 0 16px rgba(57,255,136,.22);
+    }
+
+    .metric-help {
+        color: #7fa694;
+        font-size: .74rem;
+        margin-top: .18rem;
+    }
+
+    .section-title {
+        font-family: "Space Grotesk", sans-serif;
+        font-size: 1.45rem;
+        font-weight: 700;
+        margin: 1.35rem 0 .5rem;
+        color: #f4fff8;
+        letter-spacing: -.02em;
+    }
+
+    .section-title::before {
+        content: "◈";
+        color: var(--green);
+        margin-right: .45rem;
+        text-shadow: 0 0 12px rgba(57,255,136,.7);
+    }
+
+    .rq-title {
+        font-family: "Space Grotesk", sans-serif;
+        font-size: 1.04rem;
+        font-weight: 700;
+        color: var(--green);
+        margin: 1.2rem 0 .45rem;
+        text-shadow: 0 0 12px rgba(57,255,136,.18);
+    }
+
+    .note {
+        background:
+            linear-gradient(135deg, rgba(11,43,29,.95), rgba(6,27,18,.95));
+        border: 1px solid rgba(57,255,136,.16);
+        border-left: 4px solid var(--green);
+        border-radius: 12px;
+        padding: .82rem 1rem;
+        color: #c7e2d3;
+        font-size: .9rem;
+        margin: .55rem 0;
+        box-shadow: 0 0 18px rgba(57,255,136,.05);
+    }
+
+    .formula {
+        background:
+            linear-gradient(135deg, rgba(2,18,12,.98), rgba(8,34,22,.98));
+        border: 1px solid rgba(56,232,255,.20);
+        border-radius: 12px;
+        padding: .82rem 1rem;
+        font-family: "Space Grotesk", monospace;
+        color: #dffef0;
+        margin: .55rem 0;
+        box-shadow: 0 0 20px rgba(56,232,255,.05);
+    }
+
+    /* Native metric widgets */
+    div[data-testid="stMetric"] {
+        background: rgba(10,37,25,.92);
+        border: 1px solid rgba(57,255,136,.18);
+        padding: .8rem;
+        border-radius: 16px;
+        box-shadow: 0 0 18px rgba(57,255,136,.06);
+    }
+
+    /* Tabs */
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 7px;
+        background: rgba(3,17,11,.72);
+        padding: .45rem;
+        border: 1px solid rgba(57,255,136,.13);
+        border-radius: 16px;
+        overflow-x: auto;
+    }
+
+    .stTabs [data-baseweb="tab"] {
+        background: rgba(12,39,26,.78);
+        color: #91b8a3;
+        border: 1px solid transparent;
+        border-radius: 11px;
+        padding: .55rem .9rem;
+        font-weight: 700;
+        transition: all .2s ease;
+    }
+
+    .stTabs [data-baseweb="tab"]:hover {
+        color: #ffffff;
+        border-color: rgba(57,255,136,.35);
+        box-shadow: 0 0 14px rgba(57,255,136,.10);
+    }
+
+    .stTabs [aria-selected="true"] {
+        color: #04120b !important;
+        background: linear-gradient(135deg, var(--green), var(--lime)) !important;
+        box-shadow: 0 0 20px rgba(57,255,136,.35);
+    }
+
+    /* Glowing Streamlit buttons */
+    .stButton > button,
+    .stDownloadButton > button {
+        border: 1px solid rgba(57,255,136,.45) !important;
+        border-radius: 12px !important;
+        background: linear-gradient(135deg, rgba(15,75,45,.95), rgba(7,38,24,.95)) !important;
+        color: #ecfff4 !important;
+        font-weight: 700 !important;
+        box-shadow: 0 0 16px rgba(57,255,136,.10) !important;
+        transition: all .2s ease !important;
+    }
+
+    .stButton > button:hover,
+    .stDownloadButton > button:hover {
+        transform: translateY(-2px);
+        border-color: var(--green) !important;
+        box-shadow:
+            0 0 10px rgba(57,255,136,.45),
+            0 0 28px rgba(57,255,136,.20) !important;
+        color: #ffffff !important;
+    }
+
+    /* Inputs */
+    .stTextInput input,
+    .stNumberInput input,
+    .stSelectbox div[data-baseweb="select"] > div,
+    .stMultiSelect div[data-baseweb="select"] > div,
+    .stDateInput input {
+        background: rgba(5,25,16,.90) !important;
+        border-color: rgba(57,255,136,.18) !important;
+        border-radius: 10px !important;
+    }
+
+    .stSlider [data-baseweb="slider"] div[role="slider"] {
+        background: var(--green) !important;
+        box-shadow: 0 0 10px rgba(57,255,136,.65);
+    }
+
+    /* Dataframes */
+    [data-testid="stDataFrame"] {
+        border: 1px solid rgba(57,255,136,.16);
+        border-radius: 14px;
+        overflow: hidden;
+        box-shadow: 0 0 20px rgba(0,0,0,.18);
+    }
+
+    /* File uploader */
+    [data-testid="stFileUploader"] {
+        background: rgba(7,30,20,.70);
+        border: 1px dashed rgba(57,255,136,.30);
+        border-radius: 14px;
+        padding: .35rem;
+    }
+
+    /* Sidebar headings */
+    [data-testid="stSidebar"] h2,
+    [data-testid="stSidebar"] h3 {
+        font-family: "Space Grotesk", sans-serif;
+        color: #f4fff8;
+    }
+
+    /* Small football accent */
+    .football-accent {
+        display: inline-block;
+        margin-left: .35rem;
+        filter: drop-shadow(0 0 8px rgba(255,255,255,.28));
+    }
+
+    /* Plotly containers */
+    .js-plotly-plot {
+        border-radius: 16px;
+        overflow: hidden;
+        border: 1px solid rgba(57,255,136,.10);
+        box-shadow: 0 0 22px rgba(0,0,0,.18);
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -554,7 +870,31 @@ def metric_card(label, value, help_text=""):
 
 
 def style(fig, height=430):
-    fig.update_layout(template="plotly_dark", height=height, margin=dict(l=10, r=10, t=55, b=10))
+    fig.update_layout(
+        template="plotly_dark",
+        height=height,
+        margin=dict(l=10, r=10, t=55, b=10),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(3,18,12,0.72)",
+        font=dict(family="DM Sans, sans-serif", color="#E8FFF1"),
+        title_font=dict(family="Space Grotesk, sans-serif", size=17, color="#F4FFF8"),
+        legend=dict(bgcolor="rgba(0,0,0,0)", font=dict(color="#C7E2D3")),
+        hoverlabel=dict(
+            bgcolor="#0A2A1B",
+            bordercolor="#39FF88",
+            font=dict(color="#FFFFFF")
+        ),
+        xaxis=dict(
+            gridcolor="rgba(57,255,136,0.09)",
+            zerolinecolor="rgba(57,255,136,0.16)",
+            linecolor="rgba(57,255,136,0.16)"
+        ),
+        yaxis=dict(
+            gridcolor="rgba(57,255,136,0.09)",
+            zerolinecolor="rgba(57,255,136,0.16)",
+            linecolor="rgba(57,255,136,0.16)"
+        )
+    )
     return fig
 
 
@@ -699,6 +1039,12 @@ st.markdown(
         <h1>⚽ FootLens</h1>
         <p>Football Injury Intelligence &amp; Analytics — descriptive statistics, probability,
         correlation, regression, performance comparison and evidence-based conclusions.</p>
+        <div style="margin-top:.9rem; display:inline-flex; gap:.55rem; align-items:center;
+                    padding:.42rem .75rem; border-radius:999px;
+                    background:rgba(57,255,136,.08); border:1px solid rgba(57,255,136,.20);
+                    color:#B7FF3C; font-size:.78rem; font-weight:700;">
+            <span class="football-accent">⚽</span> MATCH-DAY ANALYTICS MODE
+        </div>
     </div>
     """,
     unsafe_allow_html=True,
