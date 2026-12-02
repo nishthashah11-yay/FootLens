@@ -1057,7 +1057,7 @@ st.sidebar.markdown("## ⚽ FootLens")
 st.sidebar.caption("Football Injury Analytics — mathematical analysis, visualisation and evidence-based interpretation.")
 
 uploaded = st.sidebar.file_uploader(
-    "Upload  CSV",
+    "Upload  File",
     type=["csv"],
     help="Upload footlens_cleaned_injuries.csv, or keep the CSV in the same folder as app.py.",
 )
